@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Trône de la Forge</title>
+  <meta name="theme-color" content="#2c5a85">
+  <meta name="trone-csrf" content="{{ csrf_token }}">
+  <meta name="htmx-config" content='{"allowEval":false,"selfRequestsOnly":true,"includeIndicatorStyles":false}'>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body hx-headers="{{ hx_headers_json }}">
+  <main class="page">
+    <header class="entete">
+      <div class="entete-titre">
+        <h1>Trône de la Forge</h1>
+      </div>
+      <div class="entete-meta">
+        <span>{{ brief.maintenant | date_courte }}</span>
+        {% if avancement.livre and not avancement.livre.indisponible and avancement.livre.mois_eur is not none %}
+          <span class="livre-pill">
+            Livre {{ avancement.livre.mois_eur }}{% if avancement.livre.plafond_eur %} / {{ avancement.livre.plafond_eur }}{% endif %}
+          </span>
+        {% else %}
+          <span class="livre-pill">Livre indisponible</span>
+        {% endif %}
+        <button id="btn-notifications" type="button" class="btn btn-petit">Activer les notifications</button>
+      </div>
+    </header>
+
+    {% if avertissements %}
+      <aside class="bandeau-avertissements" role="status" hx-disable>
+        <strong>Avertissements</strong>
+        <ul>
+          {% for msg in avertissements %}
+            <li>{{ msg }}</li>
+          {% endfor %}
+        </ul>
+      </aside>
+    {% endif %}
+
+    <div id="bandeau-touch-id" class="touch-id-overlay" role="alert" aria-live="assertive" hidden>
+      <span>Pose ton doigt sur Touch ID… (délai jusqu'à 60 s)</span>
+    </div>
+
+    <section id="zone-brief" class="zone" aria-label="Brief">
+      {% include "_brief.html" %}
+    </section>
+
+    <section id="zone-idees" class="zone" aria-label="Boîte à idées">
+      <div class="zone-titre">
+        <h2>Boîte à idées</h2>
+      </div>
+      <form
+        id="form-idee"
+        class="form-idee"
+        hx-post="/actions/idees"
+        hx-target="#idees-contenu"
+        hx-swap="outerHTML"
+      >
+        <input
+          id="champ-idee"
+          type="text"
+          name="texte"
+          maxlength="2000"
+          placeholder="Une idée ? (Entrée pour noter)"
+          aria-label="Une idée ?"
+          required
+        >
+        <button type="submit" class="btn">Noter</button>
+      </form>
+      {% include "_idees.html" %}
+    </section>
+
+    <section id="zone-approbations" class="zone" aria-label="À approuver">
+      {% include "_approbations.html" %}
+    </section>
+
+    <section id="zone-avancement" class="zone" aria-label="Avancement">
+      {% include "_avancement.html" %}
+    </section>
+
+    <section id="zone-ordres" class="zone" aria-label="Ordres">
+      <div class="zone-titre">
+        <h2>③ Ordres</h2>
+      </div>
+
+      <div class="grille-ordres-forms">
+        <form
+          class="form-ordre"
+          hx-post="/actions/ordres"
+          hx-target="#ordres-contenu"
+          hx-swap="outerHTML"
+          data-confirm-message="Confirmer le lancement d'une expérience du Banc ?"
+        >
+          <h3>Lancer une expérience du Banc</h3>
+          <input type="hidden" name="type" value="banc">
+          {% set premiere_cartouche = options_ordres.cartouches[0] if options_ordres.cartouches else none %}
+          <label class="champ-ligne">
+            <span>Cartouche</span>
+            <select id="ordre-banc-cartouche" name="cartouche" required>
+              {% for c in options_ordres.cartouches %}
+                <option
+                  value="{{ c.nom }}"
+                  data-champion="{{ c.champion_actuel.variante if c.champion_actuel else '' }}"
+                  data-passages-defaut="{{ c.passages_defaut }}"
+                  data-passages-min="{{ c.passages_min }}"
+                >{{ c.nom }}</option>
+              {% else %}
+                <option value="">Aucune cartouche disponible</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="champ-ligne">
+            <span>Challenger (dépôt connu)</span>
+            <select name="challenger" required>
+              {% for d in options_ordres.depots_connus %}
+                <option value="{{ d.nom }}">{{ d.nom }}</option>
+              {% else %}
+                <option value="">Aucun dépôt connu</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="champ-ligne">
+            <span>Référence Git (ref)</span>
+            <input type="text" name="ref" value="HEAD" required>
+          </label>
+          <label class="champ-ligne">
+            <span>Champion (facultatif, pré-rempli)</span>
+            <input
+              id="ordre-banc-champion"
+              type="text"
+              name="champion"
+              value="{{ premiere_cartouche.champion_actuel.variante if premiere_cartouche and premiere_cartouche.champion_actuel else '' }}"
+              placeholder="Champion actuel"
+            >
+          </label>
+          <label class="champ-ligne">
+            <span>Passages (1–20)</span>
+            <input
+              id="ordre-banc-passages"
+              type="number"
+              name="passages"
+              min="{{ premiere_cartouche.passages_min if premiere_cartouche else 1 }}"
+              max="20"
+              value="{{ premiere_cartouche.passages_defaut if premiere_cartouche else 2 }}"
+              required
+            >
+          </label>
+          <button type="submit" class="btn btn-primaire" {% if not options_ordres.cartouches or not options_ordres.depots_connus %}disabled{% endif %}>
+            Lancer l'expérience
+          </button>
+        </form>
+
+        <form
+          class="form-ordre"
+          hx-post="/actions/ordres"
+          hx-target="#ordres-contenu"
+          hx-swap="outerHTML"
+          data-confirm-message="Confirmer le lancement de la veille (veille-vps collecter) ?"
+        >
+          <h3>Lancer la veille</h3>
+          <input type="hidden" name="type" value="veille">
+          <p class="vide">Exécute <code>veille-vps collecter</code> en processus détaché.</p>
+          <button type="submit" class="btn">Lancer la veille</button>
+        </form>
+
+        <form
+          class="form-ordre"
+          hx-post="/actions/ordres"
+          hx-target="#ordres-contenu"
+          hx-swap="outerHTML"
+          data-confirm-message="Confirmer l'ancrage horodaté du registre ?"
+        >
+          <h3>Ancrer le registre</h3>
+          <input type="hidden" name="type" value="ancrer">
+          <label class="champ-ligne">
+            <span>Autorité d'horodatage</span>
+            <select name="autorite" required>
+              {% for aut in options_ordres.autorites %}
+                <option value="{{ aut }}">{{ aut }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <button type="submit" class="btn">Ancrer le registre</button>
+        </form>
+      </div>
+
+      {% include "_ordres.html" %}
+    </section>
+
+    <section id="zone-catalogue" class="zone" aria-label="Catalogue">
+      <div class="zone-titre">
+        <h2>④ Catalogue</h2>
+      </div>
+      <form
+        class="form-catalogue"
+        hx-get="/fragments/catalogue"
+        hx-target="#catalogue-resultats"
+        hx-swap="outerHTML"
+      >
+        <input
+          type="search"
+          name="q"
+          value="{{ catalogue_q }}"
+          placeholder="Rechercher dans le catalogue des Archives…"
+          aria-label="Rechercher dans le catalogue"
+          hx-get="/fragments/catalogue"
+          hx-trigger="input changed delay:300ms, search"
+          hx-target="#catalogue-resultats"
+          hx-swap="outerHTML"
+        >
+        <button type="submit" class="btn">Rechercher</button>
+      </form>
+      {% include "_catalogue.html" %}
+    </section>
+
+    <section id="zone-archives" class="zone" aria-label="Archives">
+      {% include "_archives.html" %}
+    </section>
+  </main>
+</body>
+</html>

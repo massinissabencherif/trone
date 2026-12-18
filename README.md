@@ -40,11 +40,24 @@ veille-vps = "veille-vps"
 archives = "archives"
 ```
 
-## Commande `trone`
+## Utilisation
 
 ```sh
-trone start                         # Démarre le serveur sur 127.0.0.1:8766 et ouvre Chrome
+trone start                         # Démarre le serveur sur http://127.0.0.1:8766 et ouvre Chrome
+trone start --no-open               # Démarre sans ouvrir Chrome
 trone status                        # Indique si le serveur est en marche
 trone stop                          # Arrête le serveur enregistré dans serveur.pid
 trone verifier-promotion <id>       # Vérifie la signature SSH forge-trone au registre
 ```
+
+### Interface web installable (Chrome / Dock)
+
+1. Lancer `trone start` dans le terminal : Chrome s'ouvre sur `http://127.0.0.1:8766` (toujours `127.0.0.1`, jamais `localhost`).
+2. Pour installer l'application dans le Dock : dans Chrome, cliquer sur l'icône d'installation dans la barre d'adresse (ou menu *Enregistrer et partager → Installer la page en tant qu'application…*).
+3. Pour recevoir une alerte lorsqu'une nouvelle carte d'approbation apparaît (fenêtre ouverte) : cliquer sur **[Activer les notifications]** en haut à droite et autoriser les notifications dans Chrome.
+4. Si l'application du Dock est ouverte alors que le serveur est arrêté, le service worker affiche la page de secours rappelant de lancer `trone start`.
+
+### API JSON locale (`/api/…`, `version_api: 1`)
+
+- `GET /api/sante` répond sans authentification (avec en-tête `Host: 127.0.0.1:8766` exact).
+- Les autres routes `/api/…` acceptent soit le navigateur (même origine + `Sec-Fetch-Site: same-origin` + `X-Trone-CSRF`), soit un client natif local via `Authorization: Bearer <jeton>` lu dans `~/.labo-ia/trone/jeton` (créé en mode `0600` au premier démarrage, refusé si un en-tête `Origin` est présent).

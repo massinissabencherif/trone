@@ -1,0 +1,10 @@
+{% if erreur %}
+  <div class="msg-erreur" role="alert" hx-disable>{{ erreur }}</div>
+{% elif sortie and sortie.texte %}
+  {% if sortie.tronque %}
+    <div class="carte-meta">Affichage limité aux 200 dernières lignes (≤ 64 Ko).</div>
+  {% endif %}
+  <pre class="brut" hx-disable>{{ sortie.texte }}</pre>
+{% else %}
+  <p class="vide">Aucune sortie enregistrée pour cet ordre.</p>
+{% endif %}

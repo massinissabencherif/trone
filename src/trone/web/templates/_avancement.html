@@ -1,0 +1,109 @@
+<div id="avancement-contenu" hx-get="/fragments/avancement" hx-trigger="every 10s" hx-swap="outerHTML">
+  <div class="zone-titre">
+    <h2>② Avancement</h2>
+    <span class="compteur">
+      Attentes de Massi ({{ avancement.attentes | length }})
+      {% if avancement.nb_blocages %} · Blocages ({{ avancement.nb_blocages }}){% endif %}
+    </span>
+  </div>
+
+  {% if avancement.avertissements %}
+    <div class="msg-avert" hx-disable>
+      {% for msg in avancement.avertissements %}
+        <div>{{ msg }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  {% if avancement.projets %}
+    <table class="table-projets" hx-disable>
+      <thead>
+        <tr>
+          <th>Projet</th>
+          <th>Étapes</th>
+          <th>Prochaine étape</th>
+          <th>Blocages</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in avancement.projets %}
+          {% set faites = p.etapes_faites if p.etapes_faites is defined else (p.faites if p.faites is defined else 0) %}
+          {% set total = p.etapes_total if p.etapes_total is defined else (p.total if p.total is defined else 0) %}
+          {% set bloque = p.bloque if p.bloque is defined else (p.bloques if p.bloques is defined else 0) %}
+          <tr>
+            <td class="projet-nom">{{ p.nom or p.id or "—" }}</td>
+            <td>
+              {% if total and total > 0 %}
+                {% set nb_seg = total if total <= 20 else 20 %}
+                {% set nb_fait = ((faites * nb_seg) // total) if total > 20 else faites %}
+                <span class="etapes" aria-label="{{ faites }} sur {{ total }}">
+                  {% for i in range(nb_seg) %}
+                    <i class="{% if i < nb_fait %}faite{% endif %}"></i>
+                  {% endfor %}
+                </span>
+                <span>{{ faites }}/{{ total }}</span>
+              {% else %}
+                <span class="carte-meta">—</span>
+              {% endif %}
+            </td>
+            <td>{{ p.prochaine or "—" }}</td>
+            <td>
+              {% if bloque %}
+                <span class="stat-perte">{{ bloque }}</span>
+              {% else %}
+                <span class="carte-meta">0</span>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% elif avancement.disponible %}
+    <p class="vide">Aucun projet trouvé.</p>
+  {% endif %}
+
+  <div class="sous-bloc-grille" hx-disable>
+    <div>
+      <h3 class="sous-titre">Attentes de Massi ({{ avancement.attentes | length }})</h3>
+      {% if avancement.attentes %}
+        <ul class="liste-compacte">
+          {% for att in avancement.attentes %}
+            <li>
+              {% if att is mapping %}
+                <strong>{{ att.quoi or att.titre or att }}</strong>
+                {% if att.pourquoi %} — {{ att.pourquoi }}{% endif %}
+                {% if att.quand %} <span class="carte-meta">({{ att.quand }})</span>{% endif %}
+              {% else %}
+                {{ att }}
+              {% endif %}
+            </li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p class="vide">Aucune attente.</p>
+      {% endif %}
+    </div>
+
+    {% if veille_affichage %}
+      <div>
+        <h3 class="sous-titre">Veille du jour ({{ veille_affichage.trouvailles_jour }} trouvaille{% if veille_affichage.trouvailles_jour > 1 %}s{% endif %})</h3>
+        {% if veille_affichage.articles %}
+          <ul class="liste-compacte">
+            {% for item in veille_affichage.articles[:10] %}
+              <li>
+                {% if item.url %}
+                  <a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.titre }}</a>
+                {% else %}
+                  <span>{{ item.titre }}</span>
+                {% endif %}
+                {% if item.source %}<span class="carte-meta"> · {{ item.source }}</span>{% endif %}
+              </li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p class="vide">Aucune trouvaille listée.</p>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+</div>

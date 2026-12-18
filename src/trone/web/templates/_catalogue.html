@@ -1,0 +1,19 @@
+<div id="catalogue-resultats" hx-disable>
+  {% if catalogue_resultats %}
+    <ul class="liste-compacte">
+      {% for fiche in catalogue_resultats %}
+        <li>
+          <strong>{{ fiche.nom }}</strong>
+          <span class="badge badge-obsolete">{{ fiche.type }}</span>
+          {% if fiche.statut %}<span class="carte-meta">{{ fiche.statut }}</span>{% endif %}
+          {% if fiche.resume %} — {{ fiche.resume }}{% endif %}
+          <span class="carte-meta">({{ fiche.id }})</span>
+        </li>
+      {% endfor %}
+    </ul>
+  {% elif catalogue_q %}
+    <p class="vide">Aucun résultat pour « {{ catalogue_q }} ».</p>
+  {% else %}
+    <p class="vide">Saisis un mot-clé pour chercher dans le catalogue des Archives.</p>
+  {% endif %}
+</div>

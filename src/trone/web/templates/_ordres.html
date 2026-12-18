@@ -1,0 +1,39 @@
+<div id="ordres-contenu" hx-get="/fragments/ordres" hx-trigger="every 10s" hx-swap="outerHTML">
+  {% if message_ok %}
+    <div class="msg-ok" role="status">{{ message_ok }}</div>
+  {% endif %}
+  {% if message_erreur %}
+    <div class="msg-erreur" role="alert">{{ message_erreur }}</div>
+  {% endif %}
+
+  {% if ordres %}
+    <div>
+      {% for o in ordres[:15] %}
+        <div class="ordre-item" data-ordre-id="{{ o.id }}">
+          <div class="ordre-ligne">
+            <div hx-disable>
+              <span class="badge badge-{{ o.statut }}">{{ o.statut | libelle_statut_ordre }}</span>
+              <strong>{{ o.type | libelle_type_ordre }}</strong>
+              <span class="carte-meta">
+                · {{ o.debut | date_courte }}
+                · durée : {{ o.duree_s | duree_lisible }}
+                {% if o.code_retour is not none %} · code {{ o.code_retour }}{% endif %}
+                {% if o.verdict %} · verdict : <strong>{{ o.verdict }}</strong>{% endif %}
+              </span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-petit"
+              hx-get="/fragments/ordres/{{ o.id }}/sortie"
+              hx-target="#sortie-{{ o.id }}"
+              hx-swap="innerHTML"
+            >Sortie (200 lignes)</button>
+          </div>
+          <div id="sortie-{{ o.id }}"></div>
+        </div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <p class="vide">Aucun ordre exécuté pour l'instant.</p>
+  {% endif %}
+</div>

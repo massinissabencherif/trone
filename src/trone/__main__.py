@@ -101,12 +101,35 @@ def statut_serveur(cfg: Config) -> dict[str, Any]:
     }
 
 
+def _env_serveur(cfg: Config, config_chemin: Path | None = None) -> dict[str, str]:
+    """Prépare l'environnement du sous-processus uvicorn (config, port, PYTHONPATH)."""
+    env = os.environ.copy()
+    env["TRONE_ADRESSE"] = cfg.adresse
+    env["TRONE_PORT"] = str(cfg.port)
+    if config_chemin is not None:
+        env["TRONE_CONFIG"] = str(config_chemin)
+
+    src_root = str(Path(__file__).resolve().parents[1])
+    chemins = [src_root]
+    existant = env.get("PYTHONPATH", "")
+    if existant:
+        chemins.extend(p for p in existant.split(os.pathsep) if p)
+    # Transmet les chemins éditables déjà chargés (contournement UF_HIDDEN sur macOS)
+    for entree in sys.path:
+        if entree and (entree.endswith("/calculateur/src") or entree.endswith("/enclume/src")):
+            if entree not in chemins:
+                chemins.append(entree)
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(chemins))
+    return env
+
+
 def demarrer_serveur(
     cfg: Config,
     *,
     commande_serveur: Sequence[str] | None = None,
     ouvrir_url: Callable[[str], Any] | None = _ouvrir_dans_chrome,
     delai_demarrage: float = 10.0,
+    config_chemin: Path | None = None,
 ) -> int:
     """Démarre uvicorn en arrière-plan, attend /api/sante, puis ouvre Chrome."""
     # Récupère les ordres interrompus si le module ordres est disponible
@@ -169,6 +192,7 @@ def demarrer_serveur(
             stdout=log_flux,
             stderr=subprocess.STDOUT,
             close_fds=True,
+            env=_env_serveur(cfg, config_chemin),
         )
 
     ecrire_texte_atomique(cfg.serveur_pid_chemin, f"{proc.pid}\n")
@@ -299,6 +323,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return demarrer_serveur(
             cfg,
             ouvrir_url=None if no_open else _ouvrir_dans_chrome,
+            config_chemin=args.config,
         )
 
     if commande == "stop":

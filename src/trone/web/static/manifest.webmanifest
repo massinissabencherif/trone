@@ -1,0 +1,25 @@
+{
+  "name": "Trône de la Forge",
+  "short_name": "Trône",
+  "description": "Pilotage local de la Forge : file d'approbation, avancement, ordres et Archives.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f6f5f2",
+  "theme_color": "#2c5a85",
+  "lang": "fr",
+  "icons": [
+    {
+      "src": "/static/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/static/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

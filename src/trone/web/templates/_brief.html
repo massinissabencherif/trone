@@ -1,0 +1,9 @@
+<div id="brief-contenu" hx-get="/fragments/brief" hx-trigger="every 10s" hx-swap="outerHTML">
+  <div class="zone-titre">
+    <h2>Brief</h2>
+    {% if brief.derniere_visite_precedente %}
+      <span class="compteur">Dernière visite : {{ brief.derniere_visite_precedente | date_courte }}</span>
+    {% endif %}
+  </div>
+  <p class="brief-texte" hx-disable>{{ brief.texte }}</p>
+</div>

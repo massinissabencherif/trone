@@ -1,0 +1,5 @@
+{% if erreur %}
+  <div class="msg-erreur" role="alert" hx-disable>{{ erreur }}</div>
+{% else %}
+  <pre class="brut" hx-disable>{{ texte }}</pre>
+{% endif %}

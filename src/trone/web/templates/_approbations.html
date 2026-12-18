@@ -1,0 +1,45 @@
+<div
+  id="approbations-contenu"
+  data-carte-ids="{{ approbations.cartes | map(attribute='id') | join(',') }}"
+  hx-get="/fragments/approbations"
+  hx-trigger="every 10s"
+  hx-swap="outerHTML"
+>
+  <div class="zone-titre">
+    <h2>① À approuver</h2>
+    <span class="compteur">
+      {% if approbations.total == 0 %}
+        0 carte
+      {% else %}
+        {{ approbations.total }} carte{% if approbations.total > 1 %}s{% endif %} ({{ approbations.nb_cartouches }} cartouche{% if approbations.nb_cartouches > 1 %}s{% endif %})
+      {% endif %}
+    </span>
+  </div>
+
+  {% if message_ok %}
+    <div class="msg-ok" role="status">{{ message_ok }}</div>
+  {% endif %}
+  {% if message_erreur %}
+    <div class="msg-erreur" role="alert">{{ message_erreur }}</div>
+  {% endif %}
+
+  {% if approbations.groupes %}
+    {% for groupe in approbations.groupes %}
+      {% set carte = groupe.principale %}
+      {% include "_carte_approbation.html" %}
+      {% if groupe.anciennes %}
+        <details class="anciennes-details">
+          <summary>
+            … {{ groupe.anciennes | length }} plus ancienne{% if groupe.anciennes | length > 1 %}s{% endif %}
+            sur la même cartouche ({{ groupe.cartouche }})
+          </summary>
+          {% for carte in groupe.anciennes %}
+            {% include "_carte_approbation.html" %}
+          {% endfor %}
+        </details>
+      {% endif %}
+    {% endfor %}
+  {% else %}
+    <p class="vide">Aucune carte en attente d'approbation.</p>
+  {% endif %}
+</div>

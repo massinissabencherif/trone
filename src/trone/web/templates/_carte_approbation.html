@@ -1,0 +1,109 @@
+<article class="carte" data-carte-id="{{ carte.id }}" data-carte-etat="{{ carte.etat }}">
+  <div class="carte-tete">
+    <div class="carte-chemin" hx-disable>
+      <span>{{ carte.cartouche }}</span> ·
+      <span>{{ carte.champion_teste }}</span> → <span>{{ carte.challenger }}</span>
+    </div>
+    <div>
+      <span class="badge badge-{{ carte.etat }}">{{ carte.etat | libelle_etat_carte }}</span>
+      <span class="carte-meta">{{ carte.termine_le | date_courte }} · {{ carte.id }}</span>
+    </div>
+  </div>
+
+  {% if carte.champion_actuel_empreinte != carte.champion_teste_empreinte %}
+    <div class="msg-avert" hx-disable>
+      Champion testé : <code>{{ carte.champion_teste }}</code> — Champion actuel : <code>{{ carte.champion_actuel }}</code>.
+    </div>
+  {% endif %}
+
+  {% if carte.tests_du_challenger %}
+    <div class="msg-avert">
+      Attention : les tests exécutés proviennent du challenger (<code>tests_du_challenger</code>).
+    </div>
+  {% endif %}
+
+  {% if carte.etat == "en_erreur" and carte.erreur_precedente %}
+    <div class="msg-erreur" hx-disable>
+      Promotion précédente en échec : {{ carte.erreur_precedente }} — la carte reste réessayable.
+    </div>
+  {% endif %}
+
+  <div class="carte-stats">
+    <span class="stat-gain">+{{ carte.cas_gagnes }} cas gagné{% if carte.cas_gagnes > 1 %}s{% endif %}</span>,
+    <span class="{% if carte.cas_perdus > 0 %}stat-perte{% endif %}">{{ carte.cas_perdus }} perdu{% if carte.cas_perdus > 1 %}s{% endif %}</span>,
+    <span>{{ carte.cas_instables }} instable{% if carte.cas_instables > 1 %}s{% endif %}</span>
+  </div>
+
+  {% if carte.explications %}
+    <ul class="carte-explications" hx-disable>
+      {% for exp_txt in carte.explications %}
+        <li>{{ exp_txt }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  <div class="carte-actions">
+    {% if carte.etat == "deja_champion" %}
+      <form
+        class="form-inline"
+        hx-post="/actions/approbations/{{ carte.id }}/refuser"
+        hx-target="#approbations-contenu"
+        hx-swap="outerHTML"
+      >
+        <input type="hidden" name="motif" value="déjà champion">
+        <button type="submit" class="btn">Classer</button>
+      </form>
+    {% else %}
+      <form
+        class="form-inline"
+        data-touch-id="true"
+        hx-post="/actions/approbations/{{ carte.id }}/promouvoir"
+        hx-target="#approbations-contenu"
+        hx-swap="outerHTML"
+      >
+        <input type="hidden" name="champion_attendu" value="{{ carte.champion_actuel_empreinte }}">
+        <button
+          type="submit"
+          class="btn btn-primaire"
+          {% if not carte.peut_promouvoir %}disabled{% endif %}
+        >Promouvoir · Touch ID</button>
+      </form>
+
+      <form
+        class="form-inline"
+        hx-post="/actions/approbations/{{ carte.id }}/refuser"
+        hx-target="#approbations-contenu"
+        hx-swap="outerHTML"
+      >
+        <input
+          type="text"
+          name="motif"
+          value="{% if carte.etat == 'obsolete' %}remplacée{% endif %}"
+          placeholder="Motif (facultatif)"
+          aria-label="Motif du refus"
+          maxlength="500"
+        >
+        <button type="submit" class="btn btn-danger">Refuser</button>
+      </form>
+
+      {% if carte.etat == "obsolete" %}
+        <button
+          type="button"
+          class="btn"
+          data-relancer-cartouche="{{ carte.cartouche }}"
+          data-relancer-champion="{{ carte.champion_actuel }}"
+        >Relancer contre le champion actuel</button>
+      {% endif %}
+    {% endif %}
+
+    <button
+      type="button"
+      class="btn"
+      hx-get="/fragments/experiences/{{ carte.id }}/rapport"
+      hx-target="#rapport-{{ carte.id }}"
+      hx-swap="innerHTML"
+    >Rapport</button>
+  </div>
+
+  <div id="rapport-{{ carte.id }}"></div>
+</article>

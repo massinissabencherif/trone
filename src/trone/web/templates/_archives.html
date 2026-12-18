@@ -1,0 +1,76 @@
+<div
+  id="archives-contenu"
+  hx-get="/fragments/archives"
+  hx-trigger="every 10s, trone-maj-archives from:body"
+  hx-swap="outerHTML"
+>
+  <div class="zone-titre">
+    <h2>⑤ Archives</h2>
+    <span class="compteur">{{ archives.nb_entrees }} entrée{% if archives.nb_entrees > 1 %}s{% endif %}</span>
+  </div>
+
+  {% if message_ok %}
+    <div class="msg-ok" role="status">{{ message_ok }}</div>
+  {% endif %}
+  {% if message_erreur %}
+    <div class="msg-erreur" role="alert">{{ message_erreur }}</div>
+  {% endif %}
+
+  {% if archives.problemes %}
+    <div class="msg-erreur" hx-disable>
+      {% for pb in archives.problemes %}
+        <div>{{ pb }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  <div class="archives-barre">
+    <div>
+      {% if archives.disponible %}
+        <span>
+          {{ archives.entrees_non_commitees }} entrée{% if archives.entrees_non_commitees > 1 %}s{% endif %} non commitée{% if archives.entrees_non_commitees > 1 %}s{% endif %}
+          {% if archives.ancrages_non_commites %}
+            · {{ archives.ancrages_non_commites }} ancrage{% if archives.ancrages_non_commites > 1 %}s{% endif %} non commité{% if archives.ancrages_non_commites > 1 %}s{% endif %}
+          {% endif %}
+        </span>
+        {% if archives.envoi_en_attente %}
+          <div class="msg-avert">
+            Commité localement, envoi en attente ({{ archives.commits_en_avance }} commit{% if archives.commits_en_avance > 1 %}s{% endif %} en avance).
+          </div>
+        {% endif %}
+        {% if archives.autres_modifications %}
+          <div class="carte-meta" hx-disable>
+            Autres fichiers modifiés (hors enregistrement) : {{ archives.autres_modifications | join(", ") }}
+          </div>
+        {% endif %}
+      {% else %}
+        <span class="vide">Dépôt Archives indisponible.</span>
+      {% endif %}
+    </div>
+
+    <div class="archives-actions">
+      <form
+        data-touch-id="true"
+        hx-post="/actions/archives/enregistrer"
+        hx-target="#archives-contenu"
+        hx-swap="outerHTML"
+      >
+        <button
+          type="submit"
+          class="btn btn-primaire"
+          {% if not archives.a_enregistrer %}disabled{% endif %}
+        >Enregistrer · Touch ID</button>
+      </form>
+
+      {% if archives.envoi_en_attente %}
+        <form
+          hx-post="/actions/archives/envoyer"
+          hx-target="#archives-contenu"
+          hx-swap="outerHTML"
+        >
+          <button type="submit" class="btn">Réessayer l'envoi</button>
+        </form>
+      {% endif %}
+    </div>
+  </div>
+</div>

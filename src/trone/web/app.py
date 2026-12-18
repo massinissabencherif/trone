@@ -1,0 +1,796 @@
+"""Application web Starlette et API JSON du Trône de la Forge.
+
+Toute la logique métier reste dans `trone.noyau` : ce module délègue chaque
+opération à la façade via `anyio.to_thread.run_sync` et assure le rendu HTML/JSON.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import anyio
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from trone import noyau
+from trone.noyau.config import Config, charger_config
+from trone.noyau.erreurs import ErreurTrone
+
+from .icones import generer_icone_png
+from .securite import (
+    SecuriteMiddleware,
+    charger_ou_creer_jeton_bearer,
+    generer_jeton_csrf,
+)
+
+DOSSIER_WEB = Path(__file__).resolve().parent
+DOSSIER_TEMPLATES = DOSSIER_WEB / "templates"
+DOSSIER_STATIC = DOSSIER_WEB / "static"
+
+_MOIS_FR: tuple[str, ...] = (
+    "",
+    "janv.",
+    "févr.",
+    "mars",
+    "avr.",
+    "mai",
+    "juin",
+    "juil.",
+    "août",
+    "sept.",
+    "oct.",
+    "nov.",
+    "déc.",
+)
+
+_STATUT_PAR_CODE: dict[str, int] = {
+    "PARAMETRE_INVALIDE": 400,
+    "ORDRE_INCONNU": 400,
+    "VERDICT_NON_PROMOUVABLE": 400,
+    "EXPERIENCE_INVALIDE": 400,
+    "ORDRE_INVALIDE": 400,
+    "CONFIG_INVALIDE": 400,
+    "SIGNATURE_REFUSEE": 403,
+    "SIGNATURE_INVALIDE": 403,
+    "EXPERIENCE_INTROUVABLE": 404,
+    "ORDRE_INTROUVABLE": 404,
+    "IDEE_INTROUVABLE": 404,
+    "PROMOTION_INTROUVABLE": 404,
+    "DEJA_EN_COURS": 409,
+    "CHAMPION_OBSOLETE": 409,
+    "DEJA_CHAMPION": 409,
+    "DEJA_DECIDEE": 409,
+    "RIEN_A_ENREGISTRER": 409,
+    "ECHEC_PUSH": 502,
+}
+
+
+def _statut_http_erreur(exc: ErreurTrone) -> int:
+    return _STATUT_PAR_CODE.get(exc.code, 500)
+
+
+def _date_courte(valeur: Any) -> str:
+    if not valeur:
+        return ""
+    texte = str(valeur).strip()
+    if texte.endswith("Z"):
+        texte = texte[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(texte)
+        return f"{dt.day} {_MOIS_FR[dt.month]} {dt.strftime('%H:%M')}"
+    except ValueError:
+        return str(valeur)
+
+
+def _duree_lisible(secondes: Any) -> str:
+    if secondes is None:
+        return "—"
+    try:
+        total = int(round(float(secondes)))
+    except (TypeError, ValueError):
+        return "—"
+    if total < 60:
+        return f"{total} s"
+    minutes, reste = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} min {reste:02d}"
+    heures, minutes = divmod(minutes, 60)
+    return f"{heures} h {minutes:02d}"
+
+
+def _url_sure(valeur: Any) -> str:
+    if not isinstance(valeur, str):
+        return ""
+    propre = valeur.strip()
+    if propre.startswith("https://") or propre.startswith("http://"):
+        return propre
+    return ""
+
+
+def _libelle_etat_carte(etat: Any) -> str:
+    return {
+        "a_decider": "À décider",
+        "obsolete": "Obsolète",
+        "deja_champion": "Déjà champion",
+        "en_erreur": "En erreur",
+    }.get(str(etat), str(etat))
+
+
+def _libelle_statut_ordre(statut: Any) -> str:
+    return {
+        "en_cours": "En cours",
+        "termine": "Terminé",
+        "erreur": "Erreur",
+        "interrompu": "Interrompu",
+    }.get(str(statut), str(statut))
+
+
+def _libelle_type_ordre(type_ordre: Any) -> str:
+    return {
+        "banc": "Expérience du Banc",
+        "veille": "Veille",
+        "ancrer": "Ancrage du registre",
+    }.get(str(type_ordre), str(type_ordre))
+
+
+def _libelle_etat_idee(etat: Any) -> str:
+    return {
+        "nouvelle": "Nouvelle",
+        "retenue": "Retenue",
+        "classee": "Classée",
+    }.get(str(etat), str(etat))
+
+
+def _construire_env_jinja() -> Environment:
+    env = Environment(
+        loader=FileSystemLoader(str(DOSSIER_TEMPLATES)),
+        autoescape=select_autoescape(
+            enabled_extensions=("html", "htm", "xml"),
+            default_for_string=True,
+            default=True,
+        ),
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+    env.filters["date_courte"] = _date_courte
+    env.filters["duree_lisible"] = _duree_lisible
+    env.filters["url_sure"] = _url_sure
+    env.filters["libelle_etat_carte"] = _libelle_etat_carte
+    env.filters["libelle_statut_ordre"] = _libelle_statut_ordre
+    env.filters["libelle_type_ordre"] = _libelle_type_ordre
+    env.filters["libelle_etat_idee"] = _libelle_etat_idee
+    return env
+
+
+def _grouper_cartes(cartes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Regroupe les cartes par cartouche : la plus récente dépliée, les plus anciennes repliées."""
+    groupes: list[dict[str, Any]] = []
+    par_cartouche: dict[str, dict[str, Any]] = {}
+    for carte in cartes:
+        c = str(carte.get("cartouche") or "")
+        if c not in par_cartouche:
+            groupe = {"cartouche": c, "principale": carte, "anciennes": []}
+            par_cartouche[c] = groupe
+            groupes.append(groupe)
+        else:
+            par_cartouche[c]["anciennes"].append(carte)
+    return groupes
+
+
+def _charger_config_effective() -> Config:
+    cfg = charger_config()
+    adresse_env = os.environ.get("TRONE_ADRESSE", "").strip()
+    port_env = os.environ.get("TRONE_PORT", "").strip()
+    if adresse_env or port_env:
+        modifs: dict[str, Any] = {}
+        if adresse_env:
+            modifs["adresse"] = adresse_env
+        if port_env:
+            try:
+                port_val = int(port_env)
+            except ValueError as exc:
+                raise ErreurTrone("CONFIG_INVALIDE", f"TRONE_PORT invalide : {port_env!r}") from exc
+            modifs["port"] = port_val
+        cfg = replace(cfg, **modifs)
+    return cfg
+
+
+def _construire_compteur_approbations(cartes: list[dict[str, Any]]) -> dict[str, Any]:
+    par_cartouche: dict[str, int] = {}
+    for carte in cartes:
+        c = str(carte.get("cartouche") or "")
+        par_cartouche[c] = par_cartouche.get(c, 0) + 1
+    return {
+        "cartes": cartes,
+        "groupes": _grouper_cartes(cartes),
+        "total": len(cartes),
+        "par_cartouche": par_cartouche,
+        "nb_cartouches": len(par_cartouche),
+    }
+
+
+def _normaliser_veille_affichage(veille: Any) -> dict[str, Any] | None:
+    if not isinstance(veille, dict):
+        return None
+    brut_items = veille.get("items")
+    if not isinstance(brut_items, list):
+        brut_items = veille.get("trouvailles")
+    items: list[dict[str, str]] = []
+    if isinstance(brut_items, list):
+        for item in brut_items:
+            if isinstance(item, dict):
+                titre = str(item.get("titre") or item.get("title") or item.get("nom") or "")
+                source = str(item.get("source") or "")
+                url = _url_sure(item.get("url") or item.get("lien"))
+                if titre:
+                    items.append({"titre": titre, "source": source, "url": url})
+            elif isinstance(item, str) and item.strip():
+                items.append({"titre": item.strip(), "source": "", "url": ""})
+    trouvailles = None
+    for cle in ("trouvailles_jour", "jour", "nouvelles", "total_jour"):
+        val = veille.get(cle)
+        if isinstance(val, int) and not isinstance(val, bool):
+            trouvailles = val
+            break
+    if trouvailles is None:
+        trouvailles = len(items)
+    return {"trouvailles_jour": trouvailles, "articles": items}
+
+
+async def _lire_corps_json(request: Request, *, autoriser_vide: bool = False) -> dict[str, Any]:
+    brut = await request.body()
+    if not brut or not brut.strip():
+        if autoriser_vide:
+            return {}
+        raise ErreurTrone("PARAMETRE_INVALIDE", "Corps JSON attendu.")
+    try:
+        donnees = json.loads(brut.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ErreurTrone("PARAMETRE_INVALIDE", f"JSON invalide : {exc}") from exc
+    if not isinstance(donnees, dict):
+        raise ErreurTrone("PARAMETRE_INVALIDE", "Le corps JSON doit être un objet.")
+    return donnees
+
+
+def creer_app(
+    cfg: Config | None = None,
+    *,
+    signataire: Any = None,
+    jeton_csrf: str | None = None,
+    jeton_bearer: str | None = None,
+) -> Starlette:
+    """Construit l'application Starlette du Trône de la Forge."""
+    env_jinja = _construire_env_jinja()
+
+    etat_interne: dict[str, Any] = {
+        "cfg": cfg,
+        "jeton_csrf": jeton_csrf or generer_jeton_csrf(),
+        "jeton_bearer": jeton_bearer,
+        "signataire": signataire,
+    }
+
+    def obtenir_cfg() -> Config:
+        if etat_interne["cfg"] is None:
+            etat_interne["cfg"] = _charger_config_effective()
+        return etat_interne["cfg"]
+
+    def obtenir_contexte_securite() -> tuple[Config, str, str]:
+        c = obtenir_cfg()
+        if etat_interne["jeton_bearer"] is None:
+            etat_interne["jeton_bearer"] = charger_ou_creer_jeton_bearer(c)
+        return c, etat_interne["jeton_csrf"], etat_interne["jeton_bearer"]
+
+    def rendre(nom_gabarit: str, contexte: dict[str, Any], *, status_code: int = 200, headers: dict[str, str] | None = None) -> HTMLResponse:
+        gabarit = env_jinja.get_template(nom_gabarit)
+        html = gabarit.render(**contexte)
+        return HTMLResponse(html, status_code=status_code, headers=headers)
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette):
+        c = obtenir_cfg()
+        if etat_interne["jeton_bearer"] is None:
+            etat_interne["jeton_bearer"] = await anyio.to_thread.run_sync(
+                charger_ou_creer_jeton_bearer, c
+            )
+        await anyio.to_thread.run_sync(noyau.recuperer_ordres_interrompus, c)
+        yield
+
+    # ── Routes API JSON (/api/…) ──────────────────────────────────────────────
+
+    async def api_sante(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "version_api": noyau.VERSION_API,
+                "ok": True,
+                "service": "trone",
+            }
+        )
+
+    async def api_etat(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        donnees = await anyio.to_thread.run_sync(noyau.etat, c)
+        return JSONResponse(donnees)
+
+    async def api_brief(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        marquer = request.query_params.get("marquer_visite", "1") != "0"
+        donnees = await anyio.to_thread.run_sync(lambda: noyau.brief(c, marquer_visite=marquer))
+        return JSONResponse({"version_api": noyau.VERSION_API, **donnees})
+
+    async def api_approbations(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        cartes = await anyio.to_thread.run_sync(noyau.file_approbation, c)
+        par_cartouche: dict[str, int] = {}
+        for carte in cartes:
+            nom_c = str(carte.get("cartouche") or "")
+            par_cartouche[nom_c] = par_cartouche.get(nom_c, 0) + 1
+        return JSONResponse(
+            {
+                "version_api": noyau.VERSION_API,
+                "cartes": cartes,
+                "total": len(cartes),
+                "par_cartouche": par_cartouche,
+                "nb_cartouches": len(par_cartouche),
+            }
+        )
+
+    async def api_promouvoir(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        corps = await _lire_corps_json(request)
+        champion_attendu = corps.get("champion_attendu")
+        if not isinstance(champion_attendu, str) or not champion_attendu.strip():
+            raise ErreurTrone("PARAMETRE_INVALIDE", "Le champ 'champion_attendu' est obligatoire.")
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.promouvoir(
+                c,
+                ident,
+                champion_attendu=champion_attendu.strip(),
+                signataire=etat_interne["signataire"],
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_refuser(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        motif = corps.get("motif", "")
+        if not isinstance(motif, str):
+            raise ErreurTrone("PARAMETRE_INVALIDE", "Le motif doit être une chaîne.")
+        res = await anyio.to_thread.run_sync(lambda: noyau.refuser(c, ident, motif=motif))
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_rapport(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        texte = await anyio.to_thread.run_sync(noyau.rapport, c, ident)
+        return JSONResponse({"version_api": noyau.VERSION_API, "id": ident, "rapport": texte})
+
+    async def api_archives_enregistrer(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        res = await anyio.to_thread.run_sync(noyau.enregistrer, c)
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_archives_envoyer(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        res = await anyio.to_thread.run_sync(noyau.envoyer, c)
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_options_ordres(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        res = await anyio.to_thread.run_sync(noyau.options_ordres, c)
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_ordres_lister(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        liste = await anyio.to_thread.run_sync(noyau.ordres, c)
+        return JSONResponse({"version_api": noyau.VERSION_API, "ordres": liste})
+
+    async def api_ordres_lancer(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        corps = await _lire_corps_json(request)
+        type_ordre = corps.get("type")
+        if not isinstance(type_ordre, str) or not type_ordre.strip():
+            raise ErreurTrone("PARAMETRE_INVALIDE", "Le champ 'type' est obligatoire.")
+        params = corps.get("params", {})
+        res = await anyio.to_thread.run_sync(noyau.lancer_ordre, c, type_ordre.strip(), params)
+        return JSONResponse({"version_api": noyau.VERSION_API, "ordre": res}, status_code=201)
+
+    async def api_ordre_detail(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        res = await anyio.to_thread.run_sync(noyau.ordre, c, ident)
+        return JSONResponse({"version_api": noyau.VERSION_API, "ordre": res})
+
+    async def api_ordre_sortie(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        lignes_brut = request.query_params.get("lignes", "200")
+        try:
+            lignes = int(lignes_brut)
+        except ValueError as exc:
+            raise ErreurTrone("PARAMETRE_INVALIDE", "Le paramètre 'lignes' doit être un entier.") from exc
+        res = await anyio.to_thread.run_sync(lambda: noyau.sortie(c, ident, lignes=lignes))
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_catalogue(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        q = request.query_params.get("q", "")
+        resultats = await anyio.to_thread.run_sync(noyau.chercher, c, q)
+        return JSONResponse({"version_api": noyau.VERSION_API, "q": q, "resultats": resultats})
+
+    async def api_idees_lister(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        etat_filtre = request.query_params.get("etat") or None
+        liste = await anyio.to_thread.run_sync(lambda: noyau.idees(c, etat=etat_filtre))
+        return JSONResponse({"version_api": noyau.VERSION_API, "idees": liste})
+
+    async def api_idees_creer(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        corps = await _lire_corps_json(request)
+        texte = corps.get("texte")
+        res = await anyio.to_thread.run_sync(noyau.noter_idee, c, texte)
+        return JSONResponse({"version_api": noyau.VERSION_API, "idee": res}, status_code=201)
+
+    async def api_idees_changer(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        corps = await _lire_corps_json(request)
+        nouvel_etat = corps.get("etat")
+        res = await anyio.to_thread.run_sync(noyau.changer_idee, c, ident, nouvel_etat)
+        return JSONResponse({"version_api": noyau.VERSION_API, "idee": res})
+
+    # ── Routes HTML : Page unique, fragments htmx (10 s) et actions ──────────
+
+    async def page_accueil(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+
+        def _charger_accueil() -> dict[str, Any]:
+            # Marque derniere_visite uniquement à l'ouverture de page
+            br = noyau.brief(c, marquer_visite=True)
+            st = noyau.etat(c)
+            opts = noyau.options_ordres(c)
+            return {"brief": br, "etat": st, "options_ordres": opts}
+
+        donnees = await anyio.to_thread.run_sync(_charger_accueil)
+        st = donnees["etat"]
+        approb = _construire_compteur_approbations(st["approbations"]["cartes"])
+        av = st["avancement"]
+        return rendre(
+            "index.html",
+            {
+                "csrf_token": etat_interne["jeton_csrf"],
+                "hx_headers_json": json.dumps({"X-Trone-CSRF": etat_interne["jeton_csrf"]}),
+                "brief": donnees["brief"],
+                "idees": st["idees"],
+                "approbations": approb,
+                "avancement": av,
+                "veille_affichage": _normaliser_veille_affichage(av.get("veille")),
+                "ordres": st["ordres"],
+                "options_ordres": donnees["options_ordres"],
+                "archives": st["archives"],
+                "avertissements": st["avertissements"],
+                "catalogue_resultats": [],
+                "catalogue_q": "",
+            },
+        )
+
+    async def fragment_brief(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+
+        def _charger() -> tuple[dict[str, Any], dict[str, Any]]:
+            # Polling : ne jamais écraser derniere_visite
+            return noyau.brief(c, marquer_visite=False), noyau.avancement(c)
+
+        br, av = await anyio.to_thread.run_sync(_charger)
+        return rendre("_brief.html", {"brief": br, "avancement": av})
+
+    async def fragment_idees(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        liste = await anyio.to_thread.run_sync(noyau.idees, c)
+        return rendre("_idees.html", {"idees": liste})
+
+    async def fragment_approbations(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        cartes = await anyio.to_thread.run_sync(noyau.file_approbation, c)
+        return rendre("_approbations.html", {"approbations": _construire_compteur_approbations(cartes)})
+
+    async def fragment_rapport(request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        try:
+            texte = await anyio.to_thread.run_sync(noyau.rapport, c, ident)
+            return rendre("_rapport.html", {"ident": ident, "texte": texte, "erreur": None})
+        except ErreurTrone as exc:
+            return rendre("_rapport.html", {"ident": ident, "texte": "", "erreur": exc.message})
+
+    async def fragment_avancement(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        av = await anyio.to_thread.run_sync(noyau.avancement, c)
+        return rendre(
+            "_avancement.html",
+            {
+                "avancement": av,
+                "veille_affichage": _normaliser_veille_affichage(av.get("veille")),
+            },
+        )
+
+    async def fragment_ordres(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        liste = await anyio.to_thread.run_sync(noyau.ordres, c)
+        return rendre("_ordres.html", {"ordres": liste})
+
+    async def fragment_sortie_ordre(request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        try:
+            res = await anyio.to_thread.run_sync(lambda: noyau.sortie(c, ident, lignes=200))
+            return rendre("_sortie_ordre.html", {"sortie": res, "erreur": None})
+        except ErreurTrone as exc:
+            return rendre("_sortie_ordre.html", {"sortie": None, "erreur": exc.message})
+
+    async def fragment_catalogue(request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        q = request.query_params.get("q", "")
+        resultats = await anyio.to_thread.run_sync(noyau.chercher, c, q)
+        return rendre("_catalogue.html", {"catalogue_q": q, "catalogue_resultats": resultats})
+
+    async def fragment_archives(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        arch = await anyio.to_thread.run_sync(noyau.etat_archives, c)
+        return rendre("_archives.html", {"archives": arch})
+
+    # ── Actions HTML htmx (mutations protégées par SecuriteMiddleware) ───────
+
+    async def action_noter_idee(request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        form = await request.form()
+        texte = str(form.get("texte") or "")
+        message_ok: str | None = None
+        message_erreur: str | None = None
+        try:
+            await anyio.to_thread.run_sync(noyau.noter_idee, c, texte)
+            message_ok = "Idée notée."
+        except ErreurTrone as exc:
+            message_erreur = exc.message
+        liste = await anyio.to_thread.run_sync(noyau.idees, c)
+        return rendre(
+            "_idees.html",
+            {"idees": liste, "message_ok": message_ok, "message_erreur": message_erreur, "deplier": True},
+        )
+
+    async def action_changer_idee(request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        form = await request.form()
+        nouvel_etat = str(form.get("etat") or "")
+        message_erreur: str | None = None
+        try:
+            await anyio.to_thread.run_sync(noyau.changer_idee, c, ident, nouvel_etat)
+        except ErreurTrone as exc:
+            message_erreur = exc.message
+        liste = await anyio.to_thread.run_sync(noyau.idees, c)
+        return rendre(
+            "_idees.html",
+            {"idees": liste, "message_erreur": message_erreur, "deplier": True},
+        )
+
+    async def action_promouvoir(request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        form = await request.form()
+        champion_attendu = str(form.get("champion_attendu") or "").strip()
+        message_ok: str | None = None
+        message_erreur: str | None = None
+        try:
+            if not champion_attendu:
+                raise ErreurTrone("PARAMETRE_INVALIDE", "Champion attendu manquant.")
+            res = await anyio.to_thread.run_sync(
+                lambda: noyau.promouvoir(
+                    c,
+                    ident,
+                    champion_attendu=champion_attendu,
+                    signataire=etat_interne["signataire"],
+                )
+            )
+            message_ok = f"Promotion enregistrée au registre ({res['cartouche']})."
+        except ErreurTrone as exc:
+            message_erreur = f"[{exc.code}] {exc.message}"
+        cartes = await anyio.to_thread.run_sync(noyau.file_approbation, c)
+        return rendre(
+            "_approbations.html",
+            {
+                "approbations": _construire_compteur_approbations(cartes),
+                "message_ok": message_ok,
+                "message_erreur": message_erreur,
+            },
+            headers={"HX-Trigger": "trone-maj-archives"},
+        )
+
+    async def action_refuser(request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        ident = request.path_params["ident"]
+        form = await request.form()
+        motif = str(form.get("motif") or "")
+        message_ok: str | None = None
+        message_erreur: str | None = None
+        try:
+            await anyio.to_thread.run_sync(lambda: noyau.refuser(c, ident, motif=motif))
+            message_ok = f"Carte {ident} classée au registre."
+        except ErreurTrone as exc:
+            message_erreur = f"[{exc.code}] {exc.message}"
+        cartes = await anyio.to_thread.run_sync(noyau.file_approbation, c)
+        return rendre(
+            "_approbations.html",
+            {
+                "approbations": _construire_compteur_approbations(cartes),
+                "message_ok": message_ok,
+                "message_erreur": message_erreur,
+            },
+            headers={"HX-Trigger": "trone-maj-archives"},
+        )
+
+    async def action_lancer_ordre(request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        form = await request.form()
+        type_ordre = str(form.get("type") or "").strip()
+        message_ok: str | None = None
+        message_erreur: str | None = None
+        try:
+            params: dict[str, Any] = {}
+            if type_ordre == "banc":
+                params["cartouche"] = str(form.get("cartouche") or "").strip()
+                params["challenger"] = str(form.get("challenger") or "").strip()
+                params["ref"] = str(form.get("ref") or "HEAD").strip()
+                champ = str(form.get("champion") or "").strip()
+                if champ:
+                    params["champion"] = champ
+                passages_brut = str(form.get("passages") or "").strip()
+                if passages_brut:
+                    try:
+                        params["passages"] = int(passages_brut)
+                    except ValueError as exc:
+                        raise ErreurTrone("PARAMETRE_INVALIDE", "Le nombre de passages doit être un entier.") from exc
+            elif type_ordre == "ancrer":
+                params["autorite"] = str(form.get("autorite") or "").strip()
+            elif type_ordre == "veille":
+                params = {}
+            res = await anyio.to_thread.run_sync(noyau.lancer_ordre, c, type_ordre, params)
+            message_ok = f"Ordre lancé ({res['id']})."
+        except ErreurTrone as exc:
+            message_erreur = f"[{exc.code}] {exc.message}"
+        liste = await anyio.to_thread.run_sync(noyau.ordres, c)
+        return rendre(
+            "_ordres.html",
+            {"ordres": liste, "message_ok": message_ok, "message_erreur": message_erreur},
+        )
+
+    async def action_archives_enregistrer(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        message_ok: str | None = None
+        message_erreur: str | None = None
+        try:
+            res = await anyio.to_thread.run_sync(noyau.enregistrer, c)
+            if res.get("envoi_en_attente"):
+                message_erreur = res.get("message") or "Commité localement, envoi en attente."
+            else:
+                message_ok = res.get("message") or "Enregistré et envoyé."
+        except ErreurTrone as exc:
+            message_erreur = f"[{exc.code}] {exc.message}"
+        arch = await anyio.to_thread.run_sync(noyau.etat_archives, c)
+        return rendre(
+            "_archives.html",
+            {"archives": arch, "message_ok": message_ok, "message_erreur": message_erreur},
+        )
+
+    async def action_archives_envoyer(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        message_ok: str | None = None
+        message_erreur: str | None = None
+        try:
+            res = await anyio.to_thread.run_sync(noyau.envoyer, c)
+            message_ok = res.get("message") or "Envoi réussi."
+        except ErreurTrone as exc:
+            message_erreur = f"[{exc.code}] {exc.message}"
+        arch = await anyio.to_thread.run_sync(noyau.etat_archives, c)
+        return rendre(
+            "_archives.html",
+            {"archives": arch, "message_ok": message_ok, "message_erreur": message_erreur},
+        )
+
+    # ── Routes PWA & icônes ───────────────────────────────────────────────────
+
+    async def route_manifest(_request: Request) -> Response:
+        contenu = (DOSSIER_STATIC / "manifest.webmanifest").read_bytes()
+        return Response(contenu, media_type="application/manifest+json")
+
+    async def route_sw(_request: Request) -> Response:
+        contenu = (DOSSIER_STATIC / "sw.js").read_bytes()
+        return Response(
+            contenu,
+            media_type="application/javascript; charset=utf-8",
+            headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+        )
+
+    async def route_icone_192(_request: Request) -> Response:
+        return Response(generer_icone_png(192), media_type="image/png")
+
+    async def route_icone_512(_request: Request) -> Response:
+        return Response(generer_icone_png(512), media_type="image/png")
+
+    # ── Gestionnaire d'erreurs métier ─────────────────────────────────────────
+
+    async def gerer_erreur_trone(_request: Request, exc: Exception) -> JSONResponse:
+        assert isinstance(exc, ErreurTrone)
+        return JSONResponse(exc.to_dict(), status_code=_statut_http_erreur(exc))
+
+    routes = [
+        # Page unique et fragments/actions htmx
+        Route("/", page_accueil, methods=["GET"]),
+        Route("/fragments/brief", fragment_brief, methods=["GET"]),
+        Route("/fragments/idees", fragment_idees, methods=["GET"]),
+        Route("/fragments/approbations", fragment_approbations, methods=["GET"]),
+        Route("/fragments/experiences/{ident:str}/rapport", fragment_rapport, methods=["GET"]),
+        Route("/fragments/avancement", fragment_avancement, methods=["GET"]),
+        Route("/fragments/ordres", fragment_ordres, methods=["GET"]),
+        Route("/fragments/ordres/{ident:str}/sortie", fragment_sortie_ordre, methods=["GET"]),
+        Route("/fragments/catalogue", fragment_catalogue, methods=["GET"]),
+        Route("/fragments/archives", fragment_archives, methods=["GET"]),
+        Route("/actions/idees", action_noter_idee, methods=["POST"]),
+        Route("/actions/idees/{ident:str}", action_changer_idee, methods=["POST"]),
+        Route("/actions/approbations/{ident:str}/promouvoir", action_promouvoir, methods=["POST"]),
+        Route("/actions/approbations/{ident:str}/refuser", action_refuser, methods=["POST"]),
+        Route("/actions/ordres", action_lancer_ordre, methods=["POST"]),
+        Route("/actions/archives/enregistrer", action_archives_enregistrer, methods=["POST"]),
+        Route("/actions/archives/envoyer", action_archives_envoyer, methods=["POST"]),
+        # API JSON v1
+        Route("/api/sante", api_sante, methods=["GET"]),
+        Route("/api/etat", api_etat, methods=["GET"]),
+        Route("/api/brief", api_brief, methods=["GET"]),
+        Route("/api/approbations", api_approbations, methods=["GET"]),
+        Route("/api/approbations/{ident:str}/promouvoir", api_promouvoir, methods=["POST"]),
+        Route("/api/approbations/{ident:str}/refuser", api_refuser, methods=["POST"]),
+        Route("/api/experiences/{ident:str}/rapport", api_rapport, methods=["GET"]),
+        Route("/api/archives/enregistrer", api_archives_enregistrer, methods=["POST"]),
+        Route("/api/archives/envoyer", api_archives_envoyer, methods=["POST"]),
+        Route("/api/options-ordres", api_options_ordres, methods=["GET"]),
+        Route("/api/ordres", api_ordres_lister, methods=["GET"]),
+        Route("/api/ordres", api_ordres_lancer, methods=["POST"]),
+        Route("/api/ordres/{ident:str}", api_ordre_detail, methods=["GET"]),
+        Route("/api/ordres/{ident:str}/sortie", api_ordre_sortie, methods=["GET"]),
+        Route("/api/catalogue", api_catalogue, methods=["GET"]),
+        Route("/api/idees", api_idees_lister, methods=["GET"]),
+        Route("/api/idees", api_idees_creer, methods=["POST"]),
+        Route("/api/idees/{ident:str}", api_idees_changer, methods=["PATCH", "POST"]),
+        # PWA et statiques
+        Route("/manifest.webmanifest", route_manifest, methods=["GET"]),
+        Route("/sw.js", route_sw, methods=["GET"]),
+        Route("/icon-192.png", route_icone_192, methods=["GET"]),
+        Route("/icon-512.png", route_icone_512, methods=["GET"]),
+        Route("/static/icon-192.png", route_icone_192, methods=["GET"]),
+        Route("/static/icon-512.png", route_icone_512, methods=["GET"]),
+        Mount("/static", app=StaticFiles(directory=str(DOSSIER_STATIC), check_dir=False), name="static"),
+    ]
+
+    application = Starlette(
+        debug=False,
+        routes=routes,
+        lifespan=lifespan,
+        exception_handlers={ErreurTrone: gerer_erreur_trone},
+    )
+    application.add_middleware(SecuriteMiddleware, obtenir_contexte=obtenir_contexte_securite)
+    return application
+
+
+app = creer_app()

@@ -1,0 +1,41 @@
+<div id="idees-contenu">
+  {% if message_ok %}
+    <div class="msg-ok" role="status">{{ message_ok }}</div>
+  {% endif %}
+  {% if message_erreur %}
+    <div class="msg-erreur" role="alert">{{ message_erreur }}</div>
+  {% endif %}
+
+  <details class="idees-details" {% if deplier %}open{% endif %}>
+    <summary>Idées récentes ({{ idees | length }})</summary>
+    {% if idees %}
+      <ul class="liste-idees">
+        {% for idee in idees[:20] %}
+          <li>
+            <div class="idee-corps" hx-disable>
+              <span class="badge badge-{{ idee.etat }}">{{ idee.etat | libelle_etat_idee }}</span>
+              <span>{{ idee.texte }}</span>
+              <span class="carte-meta">· {{ idee.cree_le | date_courte }}</span>
+            </div>
+            <div class="idee-actions">
+              {% if idee.etat != "retenue" %}
+                <form hx-post="/actions/idees/{{ idee.id }}" hx-target="#idees-contenu" hx-swap="outerHTML">
+                  <input type="hidden" name="etat" value="retenue">
+                  <button type="submit" class="btn btn-petit">Retenir</button>
+                </form>
+              {% endif %}
+              {% if idee.etat != "classee" %}
+                <form hx-post="/actions/idees/{{ idee.id }}" hx-target="#idees-contenu" hx-swap="outerHTML">
+                  <input type="hidden" name="etat" value="classee">
+                  <button type="submit" class="btn btn-petit">Classer</button>
+                </form>
+              {% endif %}
+            </div>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p class="vide">Aucune idée enregistrée.</p>
+    {% endif %}
+  </details>
+</div>
