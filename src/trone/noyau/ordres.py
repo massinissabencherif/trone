@@ -71,7 +71,10 @@ def options_ordres(cfg: Config) -> dict[str, Any]:
     """Expose les choix autorisés pour le formulaire des ordres."""
     cartouches_info: list[dict[str, Any]] = []
     for c in _lister_cartouches(cfg):
-        champ = champion_actuel(cfg, c.nom)
+        try:
+            champ = champion_actuel(cfg, c.nom)
+        except ErreurTrone:
+            champ = None
         cartouches_info.append(
             {
                 "nom": c.nom,
@@ -113,7 +116,10 @@ def _valider_champion_param(
     if texte.startswith("-"):
         raise ErreurTrone("PARAMETRE_INVALIDE", "champion ne peut pas commencer par '-'.")
     # Accepte la variante exacte du champion actuel enregistré (pré-remplie par l'écran)
-    champ = champion_actuel(cfg, cartouche_nom)
+    try:
+        champ = champion_actuel(cfg, cartouche_nom)
+    except ErreurTrone:
+        champ = None
     if champ is not None and texte == champ["variante"]:
         return texte
     # Sinon exige '<nom_depot_connu>@<ref>' (ou '<nom_depot_connu>')
@@ -287,6 +293,24 @@ def _env_lanceur() -> dict[str, str]:
     return env
 
 
+def _finaliser_ordre_erreur(dossier: Path, *, erreur: str, code_retour: int = -1) -> None:
+    """Passe atomiquement un ordre encore 'en_cours' à 'erreur' lors d'un échec de lancement."""
+    fichier = dossier / "ordre.json"
+    try:
+        donnees = json.loads(fichier.read_text(encoding="utf-8"))
+        if not isinstance(donnees, dict):
+            donnees = {}
+    except (OSError, json.JSONDecodeError):
+        donnees = {}
+    if donnees.get("statut") == "en_cours":
+        donnees["statut"] = "erreur"
+        donnees["fin"] = donnees.get("fin") or maintenant_iso()
+        if donnees.get("code_retour") is None:
+            donnees["code_retour"] = code_retour
+        donnees["erreur"] = erreur
+        ecrire_json_atomique(fichier, donnees)
+
+
 def lancer_ordre(
     cfg: Config, type_ordre: str, params: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -354,37 +378,43 @@ def lancer_ordre(
             },
         )
 
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "trone.noyau._lanceur_ordre", str(dossier)],
-            shell=False,
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            env=_env_lanceur(),
-        )
-
-        # Attend brièvement que le wrapper ait acquis run.lock (+ archives.lock si ancrage)
-        marqueur = dossier / ".pret"
-        limite = time.monotonic() + 5.0
-        while time.monotonic() < limite:
-            if marqueur.is_file():
-                break
-            if proc.poll() is not None:
-                break
-            time.sleep(0.02)
-
-        if marqueur.is_file() and marqueur.read_text(encoding="utf-8").strip() == "echec_verrou":
-            raise ErreurTrone(
-                "DEJA_EN_COURS",
-                "Le verrou des Archives est devenu occupé pendant le démarrage.",
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "trone.noyau._lanceur_ordre", str(dossier)],
+                shell=False,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                env=_env_lanceur(),
             )
-        if not marqueur.is_file() and proc.poll() is not None and proc.returncode != 0:
-            raise ErreurTrone(
-                "ECHEC_LANCEMENT",
-                f"Le processus détaché de l'ordre s'est arrêté prématurément (code {proc.returncode}).",
-            )
+
+            # Attend brièvement que le wrapper ait acquis run.lock (+ archives.lock si ancrage)
+            marqueur = dossier / ".pret"
+            limite = time.monotonic() + 5.0
+            while time.monotonic() < limite:
+                if marqueur.is_file():
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+
+            if marqueur.is_file() and marqueur.read_text(encoding="utf-8").strip() == "echec_verrou":
+                raise ErreurTrone(
+                    "DEJA_EN_COURS",
+                    "Le verrou des Archives est devenu occupé pendant le démarrage.",
+                )
+            if not marqueur.is_file() and proc.poll() is not None:
+                raise ErreurTrone(
+                    "ECHEC_LANCEMENT",
+                    f"Le processus détaché de l'ordre s'est arrêté prématurément (code {proc.returncode}).",
+                )
+        except Exception as exc:
+            code_ret = proc.returncode if proc is not None and proc.poll() is not None else -1
+            _finaliser_ordre_erreur(dossier, erreur=str(exc), code_retour=code_ret)
+            raise
 
         journaliser_vigie(
             cfg.labo,

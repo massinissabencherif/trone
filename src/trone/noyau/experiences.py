@@ -19,6 +19,11 @@ from .erreurs import ErreurTrone
 _RE_SHA40 = re.compile(r"^[0-9a-f]{40}$")
 
 
+def est_sha40(valeur: Any) -> bool:
+    """Vérifie qu'une valeur est une empreinte Git hexadécimale exacte de 40 caractères."""
+    return isinstance(valeur, str) and bool(_RE_SHA40.fullmatch(valeur))
+
+
 def _charger_dossier_experience(dossier: Path) -> dict[str, Any]:
     fichier_exp = dossier / "experience.json"
     if not fichier_exp.is_file():
@@ -26,6 +31,12 @@ def _charger_dossier_experience(dossier: Path) -> dict[str, Any]:
     meta = json.loads(fichier_exp.read_text(encoding="utf-8"))
     if not isinstance(meta, dict):
         raise ValueError("experience.json n'est pas un objet JSON")
+
+    ident_meta = meta.get("id")
+    if not isinstance(ident_meta, str) or ident_meta != dossier.name:
+        raise ValueError(
+            f"identifiant d'expérience incohérent avec le dossier ({ident_meta!r} != {dossier.name!r})"
+        )
 
     verdict: dict[str, Any] = {}
     fichier_verdict = dossier / "verdict.json"
@@ -36,7 +47,7 @@ def _charger_dossier_experience(dossier: Path) -> dict[str, Any]:
         verdict = brut_verdict
 
     resultat = dict(meta)
-    resultat.setdefault("id", dossier.name)
+    resultat["id"] = dossier.name
     resultat["verdict"] = verdict
     resultat["decision"] = verdict.get("decision")
     resultat["dossier"] = str(dossier)
@@ -93,39 +104,57 @@ def rapport(cfg: Config, ident: str) -> str:
 
 def _resoudre_empreinte_variante(variante: str) -> str:
     chemin_str, sep, ref = variante.rpartition("@")
-    if not sep:
-        return ""
-    if _RE_SHA40.fullmatch(ref):
+    if not sep or not chemin_str.strip() or not ref.strip():
+        raise ValueError(f"variante mal formée : {variante!r}")
+    if est_sha40(ref):
         return ref
-    try:
-        sha = banc_empreinte(Variante(Path(chemin_str), ref))
-        if sha:
-            return sha
-    except Exception:
-        pass
-    return ref
+    sha = banc_empreinte(Variante(Path(chemin_str), ref))
+    if not est_sha40(sha):
+        raise ValueError(f"empreinte résolue invalide (SHA-40 attendu) : {sha!r}")
+    return sha
 
 
 def champion_actuel(cfg: Config, cartouche: str) -> dict[str, Any] | None:
-    """Lit ~/.labo-ia/banc/champions/<cartouche>.toml et résout son empreinte complète."""
+    """Lit ~/.labo-ia/banc/champions/<cartouche>.toml et résout son empreinte SHA-40.
+
+    Retourne None uniquement si le fichier est absent ; lève ErreurTrone('CHAMPION_INVALIDE')
+    si le fichier existe mais est illisible, corrompu ou non résoluble vers un SHA-40.
+    """
     cartouche = valider_ident(cartouche, nom_objet="nom de cartouche")
     fichier = cfg.champions_dossier / f"{cartouche}.toml"
-    if not fichier.is_file():
+    if not fichier.exists() and not fichier.is_symlink():
         return None
+    if not fichier.is_file():
+        raise ErreurTrone(
+            "CHAMPION_INVALIDE",
+            f"Le champion de {cartouche} n'est pas un fichier lisible : {fichier}",
+        )
     try:
         with fichier.open("rb") as flux:
             data = tomllib.load(flux)
-    except (OSError, tomllib.TOMLDecodeError):
-        return None
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ErreurTrone(
+            "CHAMPION_INVALIDE",
+            f"Champion corrompu pour {cartouche} : {exc}",
+        ) from exc
     variante = data.get("variante")
     if not isinstance(variante, str) or not variante.strip():
-        return None
-    sha = _resoudre_empreinte_variante(variante)
+        raise ErreurTrone(
+            "CHAMPION_INVALIDE",
+            f"Champ 'variante' absent ou invalide dans le champion de {cartouche}.",
+        )
+    try:
+        sha = _resoudre_empreinte_variante(variante.strip())
+    except Exception as exc:
+        raise ErreurTrone(
+            "CHAMPION_INVALIDE",
+            f"Empreinte du champion impossible à résoudre pour {cartouche} : {exc}",
+        ) from exc
     return {
         "cartouche": cartouche,
-        "variante": variante,
+        "variante": variante.strip(),
         "empreinte": sha,
-        "libelle": libelle_variante(variante, sha),
+        "libelle": libelle_variante(variante.strip(), sha),
         "defini_le": str(data.get("defini_le") or ""),
         "experience": str(data.get("experience") or ""),
     }

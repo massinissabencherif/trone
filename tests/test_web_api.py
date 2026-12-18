@@ -61,8 +61,11 @@ def test_api_sante_etat_brief_et_approbations_promouvoir_refuser_rapport(
         # GET /api/sante (sans auth)
         r_sante = client.get("/api/sante", headers={"Host": f"{cfg.adresse}:{cfg.port}"})
         assert r_sante.status_code == 200
-        assert r_sante.json()["ok"] is True
-        assert r_sante.json()["version_api"] == 1
+        sante_json = r_sante.json()
+        assert sante_json["ok"] is True
+        assert sante_json["service"] == "trone"
+        assert isinstance(sante_json.get("instance"), str) and sante_json["instance"]
+        assert sante_json["version_api"] == 1
 
         # GET /api/etat ne marque pas derniere_visite
         r_etat = client.get("/api/etat", headers=hdrs)

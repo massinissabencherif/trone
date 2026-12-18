@@ -137,3 +137,84 @@ def test_catalogue_chercher_retourne_champs_attendus(env_trone: dict[str, Any]) 
 
     assert chercher(cfg, "inexistant-xyz") == []
     assert chercher(cfg, "   ") == []
+
+
+def test_etat_archives_conserve_envoi_en_attente_sans_upstream(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    from dataclasses import replace
+    from tests.conftest import init_depot_git
+
+    # Dépôt archives sans upstream (et même sans remote)
+    arch_local = tmp_path / "archives-sans-upstream"
+    init_depot_git(
+        arch_local,
+        fichiers={
+            "README.md": "# Archives local\n",
+            "registre/registre.jsonl": "",
+        },
+    )
+    cfg_local = replace(env_trone["cfg"], archives=arch_local)
+
+    reg = Registre(cfg_local.registre_chemin)
+    reg.ajouter_si_absent(
+        type="decision",
+        id="forge:decision:sans-upstream-1",
+        objet="Décision sans upstream",
+        empreintes={},
+        origine="trone",
+    )
+
+    res = enregistrer(cfg_local)
+    assert res["commite"] is True
+    assert res["envoye"] is False
+    assert res["envoi_en_attente"] is True
+
+    # L'appel suivant à etat_archives() doit toujours signaler envoi_en_attente=True
+    etat = etat_archives(cfg_local)
+    assert etat["entrees_non_commitees"] == 0
+    assert etat["upstream_configure"] is False
+    assert etat["envoi_en_attente"] is True
+
+    # Configurer un remote + upstream puis pousser via envoyer() doit effacer l'attente
+    remote = tmp_path / "remote-nouveau.git"
+    remote.mkdir()
+    git(remote, "init", "--bare", "-b", "main")
+    git(arch_local, "remote", "add", "origin", str(remote))
+    git(arch_local, "config", "branch.main.remote", "origin")
+    git(arch_local, "config", "branch.main.merge", "refs/heads/main")
+    git(arch_local, "config", "push.autoSetupRemote", "true")
+
+    res_envoi = envoyer(cfg_local)
+    assert res_envoi["envoye"] is True
+    assert res_envoi["envoi_en_attente"] is False
+    assert etat_archives(cfg_local)["envoi_en_attente"] is False
+
+
+def test_etat_archives_detecte_avance_par_rapport_a_branche_distante_sans_upstream(
+    env_trone: dict[str, Any],
+) -> None:
+    cfg = env_trone["cfg"]
+    archives_dir: Path = env_trone["archives"]
+
+    # Retire explicitement l'upstream de main tout en gardant origin/main présent
+    git(archives_dir, "branch", "--unset-upstream")
+
+    reg = Registre(cfg.registre_chemin)
+    reg.ajouter_si_absent(
+        type="decision",
+        id="forge:decision:unset-upstream-1",
+        objet="Décision après unset-upstream",
+        empreintes={},
+        origine="trone",
+    )
+
+    res = enregistrer(cfg)
+    assert res["commite"] is True
+    assert res["envoye"] is False
+    assert res["envoi_en_attente"] is True
+
+    etat = etat_archives(cfg)
+    assert etat["upstream_configure"] is False
+    assert etat["envoi_en_attente"] is True
+    assert etat["commits_en_avance"] == 1

@@ -35,7 +35,11 @@
         </span>
         {% if archives.envoi_en_attente %}
           <div class="msg-avert">
-            Commité localement, envoi en attente ({{ archives.commits_en_avance }} commit{% if archives.commits_en_avance > 1 %}s{% endif %} en avance).
+            {% if archives.commits_en_avance %}
+              Commité localement, envoi en attente ({{ archives.commits_en_avance }} commit{% if archives.commits_en_avance > 1 %}s{% endif %} en avance).
+            {% else %}
+              Commité localement, envoi en attente.
+            {% endif %}
           </div>
         {% endif %}
         {% if archives.autres_modifications %}

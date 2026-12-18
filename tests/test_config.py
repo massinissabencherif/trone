@@ -103,3 +103,19 @@ def test_toml_invalide_leve_erreur_trone(tmp_path: Path, monkeypatch: pytest.Mon
     with pytest.raises(ErreurTrone) as exc:
         charger_config()
     assert exc.value.code == "CONFIG_INVALIDE"
+
+
+@pytest.mark.parametrize("mauvaise_adresse", ["0.0.0.0", "localhost", "::1", "192.168.1.10", ""])
+def test_adresse_autre_que_127_0_0_1_refusee(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mauvaise_adresse: str
+) -> None:
+    cfg_file = tmp_path / "bad-host.toml"
+    cfg_file.write_text(f'[serveur]\nadresse = "{mauvaise_adresse}"\n', encoding="utf-8")
+    monkeypatch.setenv("TRONE_CONFIG", str(cfg_file))
+    with pytest.raises(ErreurTrone) as exc_toml:
+        charger_config()
+    assert exc_toml.value.code == "CONFIG_INVALIDE"
+
+    with pytest.raises(ErreurTrone) as exc_direct:
+        Config(adresse=mauvaise_adresse)
+    assert exc_direct.value.code == "CONFIG_INVALIDE"

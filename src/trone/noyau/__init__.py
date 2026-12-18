@@ -46,17 +46,14 @@ def file_approbation(cfg: Config) -> list[dict[str, Any]]:
 
 def etat(cfg: Config) -> dict[str, Any]:
     """Agrège l'état complet du Trône pour l'écran web ou un client natif."""
-    from .approbations import compteur_par_cartouche
-    from .approbations import file_approbation as _file_approbation_cartes
+    from .approbations import compteur_par_cartouche, file_approbation_avec_avertissements
     from .archives import etat_archives
     from .assistant import brief, idees
     from .avancement import avancement
-    from .experiences import lister_experiences
     from .ordres import ordres
 
-    cartes = _file_approbation_cartes(cfg)
+    cartes, avert_approb = file_approbation_avec_avertissements(cfg)
     compteur = compteur_par_cartouche(cartes)
-    _exps, avert_exp = lister_experiences(cfg)
     av = avancement(cfg)
     arch = etat_archives(cfg)
     liste_ordres = ordres(cfg)
@@ -66,7 +63,7 @@ def etat(cfg: Config) -> dict[str, Any]:
     avertissements: list[str] = []
     for source in (
         cfg.chemins_manquants(),
-        avert_exp,
+        avert_approb,
         av.get("avertissements") or [],
         arch.get("problemes") or [],
     ):

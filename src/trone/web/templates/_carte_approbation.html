@@ -24,7 +24,11 @@
 
   {% if carte.etat == "en_erreur" and carte.erreur_precedente %}
     <div class="msg-erreur" hx-disable>
-      Promotion précédente en échec : {{ carte.erreur_precedente }} — la carte reste réessayable.
+      {% if carte.peut_promouvoir %}
+        Promotion précédente en échec : {{ carte.erreur_precedente }} — la carte reste réessayable.
+      {% else %}
+        {{ carte.erreur_precedente }} — promotion bloquée.
+      {% endif %}
     </div>
   {% endif %}
 

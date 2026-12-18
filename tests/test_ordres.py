@@ -269,3 +269,51 @@ print("Le challenger gagne 1 cas.", flush=True)
     assert len(journaux) == 1
     lignes = [json.loads(l) for l in journaux[0].read_text(encoding="utf-8").splitlines() if l.strip()]
     assert any(l["agent"] == "trone" and o["id"] in l["detail"] for l in lignes)
+
+
+def test_lancer_ordre_echec_popen_passe_ordre_a_erreur_et_relance(
+    env_trone: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    cfg = env_trone["cfg"]
+
+    def _popen_ko(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("Popen refusé simulé")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_ko)
+    with pytest.raises(OSError, match="Popen refusé simulé"):
+        lancer_ordre(cfg, "veille", {})
+
+    liste = ordres(cfg)
+    assert len(liste) == 1
+    assert liste[0]["statut"] == "erreur"
+    assert liste[0]["fin"] is not None
+    assert "Popen refusé simulé" in str(liste[0].get("erreur") or "")
+
+
+def test_lancer_ordre_lanceur_mort_avant_pret_passe_ordre_a_erreur(
+    env_trone: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    cfg = env_trone["cfg"]
+    vrai_popen = subprocess.Popen
+
+    for code_sortie in (2, 0):
+        def _popen_mort(_cmd: Any, **kwargs: Any) -> Any:
+            return vrai_popen(
+                [sys.executable, "-c", f"import sys; sys.exit({code_sortie})"],
+                **kwargs,
+            )
+
+        monkeypatch.setattr(subprocess, "Popen", _popen_mort)
+        with pytest.raises(ErreurTrone) as exc:
+            lancer_ordre(cfg, "veille", {})
+        assert exc.value.code == "ECHEC_LANCEMENT"
+
+    liste = ordres(cfg)
+    assert len(liste) == 2
+    for o in liste:
+        assert o["statut"] == "erreur"
+        assert o["fin"] is not None

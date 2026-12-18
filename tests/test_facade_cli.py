@@ -69,16 +69,18 @@ def test_cli_start_status_stop_avec_faux_serveur(
     port = _port_libre()
     cfg = replace(env_trone["cfg"], port=port)
 
-    # Faux serveur HTTP répondant 200 sur /api/sante
+    # Faux serveur HTTP répondant 200 sur /api/sante avec l'identité Trône + instance
     faux_srv = tmp_path / "faux_serveur.py"
     faux_srv.write_text(
-        f"""import json, sys
+        f"""import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+INSTANCE = os.environ.get("TRONE_INSTANCE", "")
 
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/sante":
-            corps = json.dumps({{"ok": True, "service": "trone"}}).encode()
+            corps = json.dumps({{"ok": True, "service": "trone", "instance": INSTANCE}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(corps)))
@@ -113,9 +115,14 @@ HTTPServer(("127.0.0.1", {port}), H).serve_forever()
         assert cfg.serveur_pid_chemin.is_file()
         assert urls_ouvertes == [f"http://127.0.0.1:{port}"]
 
+        ident_fichier = json.loads(cfg.serveur_pid_chemin.read_text(encoding="utf-8"))
+        assert isinstance(ident_fichier["pid"], int)
+        assert isinstance(ident_fichier["instance"], str) and ident_fichier["instance"]
+
         st1 = cli.statut_serveur(cfg)
         assert st1["en_marche"] is True
-        assert st1["pid"] == int(cfg.serveur_pid_chemin.read_text(encoding="utf-8").strip())
+        assert st1["sante"] is True
+        assert st1["pid"] == ident_fichier["pid"]
 
         # stop arrête le pid enregistré et nettoie serveur.pid
         code_stop = cli.arreter_serveur(cfg)
@@ -126,6 +133,152 @@ HTTPServer(("127.0.0.1", {port}), H).serve_forever()
         # Nettoyage garanti même en cas d'échec d'assertion
         if cfg.serveur_pid_chemin.is_file():
             cli.arreter_serveur(cfg)
+
+
+def test_cli_stop_et_start_avec_pid_reutilise_nettoie_sans_tuer(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    port = _port_libre()
+    cfg = replace(env_trone["cfg"], port=port)
+    cfg.dossier_trone.mkdir(parents=True, exist_ok=True)
+
+    # Processus tiers bien vivant dont le PID est dans serveur.pid (simulation de PID réutilisé)
+    autre_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    faux_srv = tmp_path / "faux_trone_valide.py"
+    faux_srv.write_text(
+        f"""import json, os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+INSTANCE = os.environ.get("TRONE_INSTANCE", "")
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/sante":
+            corps = json.dumps({{"ok": True, "service": "trone", "instance": INSTANCE}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(corps)))
+            self.end_headers()
+            self.wfile.write(corps)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, *args):
+        pass
+
+HTTPServer(("127.0.0.1", {port}), H).serve_forever()
+""",
+        encoding="utf-8",
+    )
+
+    try:
+        # 1. PID réutilisé + jeton d'instance différent -> stop nettoie serveur.pid SANS envoyer de signal
+        cfg.serveur_pid_chemin.write_text(
+            json.dumps({"pid": autre_proc.pid, "instance": "jeton-perime"}),
+            encoding="utf-8",
+        )
+        assert cli.statut_serveur(cfg)["en_marche"] is False
+        assert cli.arreter_serveur(cfg) == 0
+        assert not cfg.serveur_pid_chemin.exists()
+        assert autre_proc.poll() is None
+
+        # 2. Même cas avec un ancien fichier PID numérique brut -> stop nettoie sans tuer
+        cfg.serveur_pid_chemin.write_text(f"{autre_proc.pid}\n", encoding="utf-8")
+        assert cli.arreter_serveur(cfg) == 0
+        assert not cfg.serveur_pid_chemin.exists()
+        assert autre_proc.poll() is None
+
+        # 3. start ne reste pas bloqué sur un PID réutilisé : nettoie sans tuer et démarre Trône
+        cfg.serveur_pid_chemin.write_text(
+            json.dumps({"pid": autre_proc.pid, "instance": "jeton-perime"}),
+            encoding="utf-8",
+        )
+        code = cli.demarrer_serveur(
+            cfg,
+            commande_serveur=[sys.executable, str(faux_srv)],
+            ouvrir_url=None,
+            delai_demarrage=5.0,
+        )
+        assert code == 0
+        assert autre_proc.poll() is None
+        assert cli.statut_serveur(cfg)["en_marche"] is True
+        assert cli.arreter_serveur(cfg) == 0
+        assert autre_proc.poll() is None
+    finally:
+        if cfg.serveur_pid_chemin.is_file():
+            cli.arreter_serveur(cfg)
+        if autre_proc.poll() is None:
+            autre_proc.terminate()
+            try:
+                autre_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                autre_proc.kill()
+
+
+def test_cli_verifier_sante_refuse_service_non_trone_ou_mauvaise_instance(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    port = _port_libre()
+    cfg = replace(env_trone["cfg"], port=port)
+    cfg.dossier_trone.mkdir(parents=True, exist_ok=True)
+
+    # Serveur HTTP tiers qui répond 200 OK sur /api/sante mais sans identité Trône correspondante
+    faux_tiers = tmp_path / "faux_tiers.py"
+    faux_tiers.write_text(
+        f"""import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        corps = json.dumps({{"ok": True, "service": "autre", "instance": "autre-id"}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(corps)))
+        self.end_headers()
+        self.wfile.write(corps)
+    def log_message(self, *args):
+        pass
+
+HTTPServer(("127.0.0.1", {port}), H).serve_forever()
+""",
+        encoding="utf-8",
+    )
+    proc_tiers = subprocess.Popen(
+        [sys.executable, str(faux_tiers)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Attend que le port soit ouvert
+        import time
+
+        for _ in range(50):
+            if cli._port_occupe("127.0.0.1", port):
+                break
+            time.sleep(0.05)
+
+        cfg.serveur_pid_chemin.write_text(
+            json.dumps({"pid": proc_tiers.pid, "instance": "jeton-trone"}),
+            encoding="utf-8",
+        )
+        assert cli.statut_serveur(cfg)["en_marche"] is False
+        assert cli.arreter_serveur(cfg) == 0
+        assert not cfg.serveur_pid_chemin.exists()
+        assert proc_tiers.poll() is None
+    finally:
+        if proc_tiers.poll() is None:
+            proc_tiers.terminate()
+            try:
+                proc_tiers.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc_tiers.kill()
 
 
 def test_cli_start_refuse_si_port_pris_par_autre_chose(env_trone: dict[str, Any]) -> None:

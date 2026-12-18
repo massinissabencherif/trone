@@ -22,7 +22,7 @@ depot_banc = "~/Desktop/banc"
 hub_mcp = "~/Desktop/hub-mcp"
 
 [serveur]
-adresse = "127.0.0.1"
+adresse = "127.0.0.1" # seule adresse autorisée en v0
 port = 8766
 
 [signature]
@@ -59,5 +59,5 @@ trone verifier-promotion <id>       # Vérifie la signature SSH forge-trone au r
 
 ### API JSON locale (`/api/…`, `version_api: 1`)
 
-- `GET /api/sante` répond sans authentification (avec en-tête `Host: 127.0.0.1:8766` exact).
+- `GET /api/sante` répond sans authentification (avec en-tête `Host: 127.0.0.1:8766` exact) avec `{"version_api": 1, "ok": true, "service": "trone", "instance": "<jeton>"}`.
 - Les autres routes `/api/…` acceptent soit le navigateur (même origine + `Sec-Fetch-Site: same-origin` + `X-Trone-CSRF`), soit un client natif local via `Authorization: Bearer <jeton>` lu dans `~/.labo-ia/trone/jeton` (créé en mode `0600` au premier démarrage, refusé si un en-tête `Origin` est présent).

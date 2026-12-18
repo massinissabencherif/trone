@@ -22,6 +22,13 @@
   {% if message_erreur %}
     <div class="msg-erreur" role="alert">{{ message_erreur }}</div>
   {% endif %}
+  {% if avertissements_approbations %}
+    <div class="msg-avert" role="status" hx-disable>
+      {% for msg in avertissements_approbations %}
+        <div>{{ msg }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
 
   {% if approbations.groupes %}
     {% for groupe in approbations.groupes %}

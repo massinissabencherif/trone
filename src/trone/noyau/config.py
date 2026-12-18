@@ -103,6 +103,14 @@ class Config:
     binaires: dict[str, str] = field(default_factory=_binaires_defaut)
     delai_signature: int = DELAI_SIGNATURE_DEFAUT
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.adresse, str) or self.adresse != ADRESSE_DEFAUT:
+            raise ErreurTrone(
+                "CONFIG_INVALIDE",
+                f"Adresse d'écoute non autorisée en v0 : {self.adresse!r} "
+                f"(seule {ADRESSE_DEFAUT!r} est autorisée).",
+            )
+
     @property
     def dossier_trone(self) -> Path:
         return self.labo / "trone"
@@ -222,7 +230,14 @@ def charger_config(chemin: Path | None = None) -> Config:
     depot_banc = _chemin(_lire_cle(donnees, "chemins", "depot_banc", bureau / "banc"))
     hub_mcp = _chemin(_lire_cle(donnees, "chemins", "hub_mcp", bureau / "hub-mcp"))
 
-    adresse = str(_lire_cle(donnees, "serveur", "adresse", ADRESSE_DEFAUT))
+    adresse_brute = _lire_cle(donnees, "serveur", "adresse", ADRESSE_DEFAUT)
+    if not isinstance(adresse_brute, str) or adresse_brute.strip() != ADRESSE_DEFAUT:
+        raise ErreurTrone(
+            "CONFIG_INVALIDE",
+            f"Adresse d'écoute non autorisée en v0 : {adresse_brute!r} "
+            f"(seule {ADRESSE_DEFAUT!r} est autorisée).",
+        )
+    adresse = ADRESSE_DEFAUT
     port_brut = _lire_cle(donnees, "serveur", "port", PORT_DEFAUT)
     if isinstance(port_brut, bool) or not isinstance(port_brut, int) or not (1 <= port_brut <= 65535):
         raise ErreurTrone("CONFIG_INVALIDE", f"Port invalide : {port_brut!r}")

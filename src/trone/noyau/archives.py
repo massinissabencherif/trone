@@ -10,12 +10,18 @@ from typing import Any
 from archives.catalogue import verifier as verifier_catalogue
 from archives.registre import Registre, verifier_contre_git
 
-from ._outils import journaliser_vigie, verrou_exclusif
+from ._outils import (
+    ecrire_json_atomique,
+    journaliser_vigie,
+    maintenant_utc_iso,
+    verrou_exclusif,
+)
 from .config import Config
 from .erreurs import ErreurTrone
 
 _CHEMIN_REGISTRE = "registre/registre.jsonl"
 _CHEMIN_ANCRAGES = "registre/ancrages"
+_FICHIER_MARQUEUR_ENVOI = "archives-envoi-attente.json"
 
 
 def _git(racine: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -50,23 +56,126 @@ def _compter_entrees_non_commitees(cfg: Config, nb_entrees: int) -> int:
     return max(0, nb_entrees - nb_commitees)
 
 
+def _chemin_marqueur_envoi(cfg: Config) -> Path:
+    return cfg.dossier_trone / _FICHIER_MARQUEUR_ENVOI
+
+
+def _ecrire_marqueur_envoi_attente(cfg: Config, *, commit: str, erreur: str) -> None:
+    try:
+        racine_res = str(cfg.archives.resolve())
+    except OSError:
+        racine_res = str(cfg.archives)
+    ecrire_json_atomique(
+        _chemin_marqueur_envoi(cfg),
+        {
+            "archives": racine_res,
+            "commit": commit,
+            "ts_utc": maintenant_utc_iso(),
+            "erreur": erreur,
+        },
+    )
+
+
+def _lire_marqueur_envoi_attente(cfg: Config) -> dict[str, Any] | None:
+    chemin = _chemin_marqueur_envoi(cfg)
+    if not chemin.is_file():
+        return None
+    try:
+        donnees = json.loads(chemin.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(donnees, dict):
+        return None
+    try:
+        racine_res = str(cfg.archives.resolve())
+    except OSError:
+        racine_res = str(cfg.archives)
+    if donnees.get("archives") and donnees.get("archives") != racine_res:
+        return None
+    return donnees
+
+
+def _supprimer_marqueur_envoi_attente(cfg: Config) -> None:
+    try:
+        _chemin_marqueur_envoi(cfg).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def verifier_depot_git_registre(racine: Path) -> list[str]:
+    """Vérifie strictement que `racine` est un dépôt Git avec HEAD et un registre suivi."""
+    if not racine.is_dir():
+        return [f"Dépôt Archives introuvable : {racine}"]
+    if not (racine / ".git").exists():
+        return [f"Le dossier Archives n'est pas un dépôt Git (.git absent) : {racine}"]
+
+    dans_arbre = _git(racine, "rev-parse", "--is-inside-work-tree")
+    if dans_arbre.returncode != 0 or dans_arbre.stdout.strip() != "true":
+        return [f"Le dossier Archives n'est pas un dépôt Git valide : {racine}"]
+
+    toplevel = _git(racine, "rev-parse", "--show-toplevel")
+    if toplevel.returncode != 0:
+        return [f"Impossible de déterminer la racine Git d'Archives : {racine}"]
+    try:
+        if Path(toplevel.stdout.strip()).resolve() != racine.resolve():
+            return [f"Le dossier Archives n'est pas la racine de son dépôt Git : {racine}"]
+    except OSError:
+        return [f"Impossible de résoudre la racine Git d'Archives : {racine}"]
+
+    head = _git(racine, "rev-parse", "--verify", "--quiet", "HEAD")
+    if head.returncode != 0:
+        return ["Le dépôt Archives n'a pas de commit HEAD."]
+
+    suivi = _git(racine, "ls-files", "--error-unmatch", "--", _CHEMIN_REGISTRE)
+    if suivi.returncode != 0:
+        return [f"Le fichier {_CHEMIN_REGISTRE} n'est pas suivi par Git dans Archives."]
+
+    dans_head = _git(racine, "cat-file", "-e", f"HEAD:{_CHEMIN_REGISTRE}")
+    if dans_head.returncode != 0:
+        return [f"Le fichier {_CHEMIN_REGISTRE} est absent de HEAD dans Archives."]
+
+    return []
+
+
 def _commits_en_avance(racine: Path) -> tuple[int, bool]:
     """Retourne (commits_en_avance, upstream_configure)."""
     verif_u = _git(racine, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-    if verif_u.returncode != 0:
-        return 0, False
-    res = _git(racine, "rev-list", "--count", "@{u}..HEAD")
-    if res.returncode != 0:
-        return 0, True
-    try:
-        return int(res.stdout.strip() or "0"), True
-    except ValueError:
-        return 0, True
+    if verif_u.returncode == 0:
+        res = _git(racine, "rev-list", "--count", "@{u}..HEAD")
+        if res.returncode != 0:
+            return 0, True
+        try:
+            return int(res.stdout.strip() or "0"), True
+        except ValueError:
+            return 0, True
+
+    # Sans @{u} : tente de comparer à la branche distante configurée (ex. origin/<branche>)
+    branche_res = _git(racine, "symbolic-ref", "--short", "-q", "HEAD")
+    if branche_res.returncode == 0:
+        branche = branche_res.stdout.strip()
+        if branche:
+            remote_res = _git(racine, "config", "--get", f"branch.{branche}.remote")
+            remote = remote_res.stdout.strip() if remote_res.returncode == 0 else ""
+            if not remote:
+                remotes = _git(racine, "remote")
+                if remotes.returncode == 0 and "origin" in remotes.stdout.splitlines():
+                    remote = "origin"
+            if remote:
+                ref_distante = f"refs/remotes/{remote}/{branche}"
+                if _git(racine, "rev-parse", "--verify", "--quiet", ref_distante).returncode == 0:
+                    res = _git(racine, "rev-list", "--count", f"{ref_distante}..HEAD")
+                    if res.returncode == 0:
+                        try:
+                            return int(res.stdout.strip() or "0"), False
+                        except ValueError:
+                            return 0, False
+    return 0, False
 
 
 def _verifier_git_pret(racine: Path) -> None:
-    if not racine.is_dir() or not (racine / ".git").exists():
-        raise ErreurTrone("ARCHIVES_INVALIDE", f"Dépôt Git Archives introuvable : {racine}")
+    problemes = verifier_depot_git_registre(racine)
+    if problemes:
+        raise ErreurTrone("ARCHIVES_INVALIDE", problemes[0], {"problemes": problemes})
     if _git(racine, "symbolic-ref", "-q", "HEAD").returncode != 0:
         raise ErreurTrone(
             "ARCHIVES_INVALIDE",
@@ -130,7 +239,7 @@ def etat_archives(cfg: Config) -> dict[str, Any]:
         }
 
     registre = Registre(cfg.registre_chemin)
-    problemes: list[str] = []
+    problemes: list[str] = verifier_depot_git_registre(cfg.archives)
     try:
         nb_entrees = len(registre.entrees())
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -162,6 +271,11 @@ def etat_archives(cfg: Config) -> dict[str, Any]:
                 autres.append(chemin)
 
     commits_avance, upstream = _commits_en_avance(cfg.archives)
+    marqueur_envoi = _lire_marqueur_envoi_attente(cfg)
+    if upstream and commits_avance == 0 and marqueur_envoi is not None:
+        _supprimer_marqueur_envoi_attente(cfg)
+        marqueur_envoi = None
+    envoi_en_attente = commits_avance > 0 or marqueur_envoi is not None
     a_enregistrer = registre_modifie or entrees_non_commitees > 0 or ancrages_non_commites > 0
 
     return {
@@ -170,7 +284,7 @@ def etat_archives(cfg: Config) -> dict[str, Any]:
         "entrees_non_commitees": entrees_non_commitees,
         "ancrages_non_commites": ancrages_non_commites,
         "a_enregistrer": a_enregistrer,
-        "envoi_en_attente": commits_avance > 0,
+        "envoi_en_attente": envoi_en_attente,
         "commits_en_avance": commits_avance,
         "upstream_configure": upstream,
         "autres_modifications": autres,
@@ -197,10 +311,11 @@ def enregistrer(cfg: Config) -> dict[str, Any]:
         chemins = _chemins_autorises_modifies(cfg.archives)
         if not chemins:
             avance, _ = _commits_en_avance(cfg.archives)
+            en_attente = avance > 0 or _lire_marqueur_envoi_attente(cfg) is not None
             raise ErreurTrone(
                 "RIEN_A_ENREGISTRER",
                 "Aucune entrée ou ancrage non commité à enregistrer.",
-                {"envoi_en_attente": avance > 0},
+                {"envoi_en_attente": en_attente},
             )
 
         # Stage uniquement les fichiers du registre et des ancrages
@@ -246,6 +361,7 @@ def enregistrer(cfg: Config) -> dict[str, Any]:
         # Push séparé : un échec n'annule pas le commit et ne recommite pas
         res_push = _git(cfg.archives, "push", timeout=60)
         if res_push.returncode != 0:
+            _ecrire_marqueur_envoi_attente(cfg, commit=sha, erreur=res_push.stderr.strip())
             journaliser_vigie(
                 cfg.labo,
                 type_evenement="archives",
@@ -262,6 +378,7 @@ def enregistrer(cfg: Config) -> dict[str, Any]:
                 "message": "Commité localement, envoi en attente.",
             }
 
+        _supprimer_marqueur_envoi_attente(cfg)
         journaliser_vigie(
             cfg.labo,
             type_evenement="archives",
@@ -289,11 +406,14 @@ def envoyer(cfg: Config) -> dict[str, Any]:
         _verifier_git_pret(cfg.archives)
         res_push = _git(cfg.archives, "push", timeout=60)
         if res_push.returncode != 0:
+            sha = _git(cfg.archives, "rev-parse", "HEAD").stdout.strip()
+            _ecrire_marqueur_envoi_attente(cfg, commit=sha, erreur=res_push.stderr.strip())
             raise ErreurTrone(
                 "ECHEC_PUSH",
                 "L'envoi vers le dépôt distant des Archives a échoué.",
                 {"stderr": res_push.stderr.strip(), "envoi_en_attente": True},
             )
+        _supprimer_marqueur_envoi_attente(cfg)
         journaliser_vigie(
             cfg.labo,
             type_evenement="archives",

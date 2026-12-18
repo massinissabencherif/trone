@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
@@ -268,15 +269,22 @@ def creer_app(
     signataire: Any = None,
     jeton_csrf: str | None = None,
     jeton_bearer: str | None = None,
+    instance: str | None = None,
 ) -> Starlette:
     """Construit l'application Starlette du Trône de la Forge."""
     env_jinja = _construire_env_jinja()
 
+    jeton_instance = (
+        instance
+        or os.environ.get("TRONE_INSTANCE", "").strip()
+        or secrets.token_hex(16)
+    )
     etat_interne: dict[str, Any] = {
         "cfg": cfg,
         "jeton_csrf": jeton_csrf or generer_jeton_csrf(),
         "jeton_bearer": jeton_bearer,
         "signataire": signataire,
+        "instance": jeton_instance,
     }
 
     def obtenir_cfg() -> Config:
@@ -313,6 +321,7 @@ def creer_app(
                 "version_api": noyau.VERSION_API,
                 "ok": True,
                 "service": "trone",
+                "instance": etat_interne["instance"],
             }
         )
 
@@ -329,7 +338,12 @@ def creer_app(
 
     async def api_approbations(_request: Request) -> JSONResponse:
         c = obtenir_cfg()
-        cartes = await anyio.to_thread.run_sync(noyau.file_approbation, c)
+        from trone.noyau.approbations import file_approbation_avec_avertissements
+
+        cartes_obj, avertissements = await anyio.to_thread.run_sync(
+            file_approbation_avec_avertissements, c
+        )
+        cartes = [carte.to_dict() for carte in cartes_obj]
         par_cartouche: dict[str, int] = {}
         for carte in cartes:
             nom_c = str(carte.get("cartouche") or "")
@@ -341,6 +355,7 @@ def creer_app(
                 "total": len(cartes),
                 "par_cartouche": par_cartouche,
                 "nb_cartouches": len(par_cartouche),
+                "avertissements": avertissements,
             }
         )
 
@@ -503,8 +518,19 @@ def creer_app(
 
     async def fragment_approbations(_request: Request) -> HTMLResponse:
         c = obtenir_cfg()
-        cartes = await anyio.to_thread.run_sync(noyau.file_approbation, c)
-        return rendre("_approbations.html", {"approbations": _construire_compteur_approbations(cartes)})
+        from trone.noyau.approbations import file_approbation_avec_avertissements
+
+        cartes_obj, avertissements = await anyio.to_thread.run_sync(
+            file_approbation_avec_avertissements, c
+        )
+        cartes = [carte.to_dict() for carte in cartes_obj]
+        return rendre(
+            "_approbations.html",
+            {
+                "approbations": _construire_compteur_approbations(cartes),
+                "avertissements_approbations": avertissements,
+            },
+        )
 
     async def fragment_rapport(request: Request) -> HTMLResponse:
         c = obtenir_cfg()

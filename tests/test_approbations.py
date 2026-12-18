@@ -360,3 +360,347 @@ def test_refuser_enregistre_decision_terminale_sans_signature(env_trone: dict[st
     with pytest.raises(ErreurTrone) as exc:
         refuser(cfg, "exp-refus-1", motif="encore")
     assert exc.value.code == "DEJA_DECIDEE"
+
+
+def test_champion_corrompu_carte_en_erreur_et_promotion_refusee_avant_signature(
+    env_trone: dict[str, Any],
+) -> None:
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+
+    cfg.champions_dossier.mkdir(parents=True, exist_ok=True)
+    (cfg.champions_dossier / "tests-python.toml").write_text("variante = [cassé\n", encoding="utf-8")
+    creer_experience(
+        env_trone["labo"],
+        "exp-champ-corrompu",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+    )
+
+    from trone import noyau
+
+    cartes = file_approbation(cfg)
+    assert len(cartes) == 1
+    assert cartes[0].id == "exp-champ-corrompu"
+    assert cartes[0].etat == "en_erreur"
+    assert cartes[0].peut_promouvoir is False
+    assert cartes[0].erreur_precedente is not None
+
+    etat = noyau.etat(cfg)
+    assert any("tests-python" in a for a in etat["avertissements"])
+
+    espion = _SignataireEspion()
+    with pytest.raises(ErreurTrone) as exc:
+        promouvoir(cfg, "exp-champ-corrompu", champion_attendu=v1, signataire=espion)
+    assert exc.value.code == "CHAMPION_INVALIDE"
+    assert espion.appels == 0
+
+
+def test_promouvoir_valide_statut_et_quatre_empreintes_sha40_avant_signature(
+    env_trone: dict[str, Any],
+) -> None:
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+    _ecrire_champion(cfg, "tests-python", depot, v1)
+
+    # 1. statut != "terminee"
+    creer_experience(
+        env_trone["labo"],
+        "exp-non-terminee",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+        statut="en_cours",
+    )
+    # 2. empreinte epreuve absente / tests trop courte
+    d_bad = creer_experience(
+        env_trone["labo"],
+        "exp-empreintes-ko",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+        epreuve_sha="abc1234",
+        tests_sha="def5678",
+    )
+    # 3. empreinte champion courte
+    creer_experience(
+        env_trone["labo"],
+        "exp-champ-court",
+        champion_depot=depot,
+        champion_sha=v1[:10],
+        challenger_depot=depot,
+        challenger_sha=v2,
+    )
+    # 4. empreinte epreuve totalement absente du dict
+    meta_ep = json.loads((d_bad / "experience.json").read_text(encoding="utf-8"))
+    meta_ep["empreintes"].pop("epreuve", None)
+    (d_bad / "experience.json").write_text(json.dumps(meta_ep), encoding="utf-8")
+
+    espion = _SignataireEspion()
+    for ident in ("exp-non-terminee", "exp-empreintes-ko", "exp-champ-court"):
+        with pytest.raises(ErreurTrone) as exc:
+            promouvoir(cfg, ident, champion_attendu=v1, signataire=espion)
+        assert exc.value.code == "EXPERIENCE_INVALIDE", ident
+    assert espion.appels == 0
+
+    # Expériences invalides -> pas de disparition silencieuse : avertissements visibles dans etat()
+    from trone import noyau
+
+    etat = noyau.etat(cfg)
+    assert etat["approbations"]["cartes"] == []
+    averts = "\n".join(etat["avertissements"])
+    assert "exp-non-terminee" in averts
+    assert "exp-empreintes-ko" in averts
+    assert "exp-champ-court" in averts
+
+
+def test_echec_registre_message_fidele_si_restauration_echoue(
+    env_trone: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trone.noyau import approbations as mod_approb
+
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+    _ecrire_champion(cfg, "tests-python", depot, v1)
+    creer_experience(
+        env_trone["labo"],
+        "exp-rest-ko",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+    )
+    signataire = SignataireCleFichier(env_trone["cle_privee"])
+
+    def _echec_ajout(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise OSError("Disque plein")
+
+    monkeypatch.setattr(Registre, "ajouter_si_absent", _echec_ajout)
+    monkeypatch.setattr(mod_approb, "_restaurer_champion", lambda _p, _c: False)
+
+    with pytest.raises(ErreurTrone) as exc:
+        promouvoir(cfg, "exp-rest-ko", champion_attendu=v1, signataire=signataire)
+    assert exc.value.code == "ECHEC_REGISTRE"
+    assert exc.value.details["restauration_reussie"] is False
+    assert "champion restauré" not in exc.value.message.lower()
+    assert "restauration" in exc.value.message.lower()
+
+
+def test_file_approbation_registre_illisible_avertit_et_aucune_carte_promouvable(
+    env_trone: dict[str, Any],
+) -> None:
+    from trone import noyau
+
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+    creer_experience(
+        env_trone["labo"],
+        "exp-reg-err",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+    )
+    # Corrompt le registre
+    cfg.registre_chemin.write_text("{json cassé\n", encoding="utf-8")
+
+    cartes = file_approbation(cfg)
+    assert not any(c.peut_promouvoir for c in cartes)
+    assert cartes == []
+
+    etat = noyau.etat(cfg)
+    assert etat["approbations"]["cartes"] == []
+    assert any("registre" in a.lower() for a in etat["avertissements"])
+
+
+def test_verifier_promotion_refuse_transplantation_et_alterations(
+    env_trone: dict[str, Any],
+) -> None:
+    from archives.registre import json_canonique
+    from trone.noyau.signature import empreinte_cle_publique
+
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+    _ecrire_champion(cfg, "tests-python", depot, v1)
+    creer_experience(
+        env_trone["labo"],
+        "exp-src-a",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+        epreuve_sha=env_trone["epreuve_sha"],
+    )
+    signataire = SignataireCleFichier(env_trone["cle_privee"])
+    res_a = promouvoir(cfg, "exp-src-a", champion_attendu=v1, signataire=signataire)
+    entree_a = res_a["entree"]
+    reg = Registre(cfg.registre_chemin)
+
+    # 1. Transplantation : même decision_signee + signature valides de A dans une entrée B
+    reg.ajouter_si_absent(
+        type="promotion",
+        id="forge:promotion:exp-cible-b",
+        objet="Transplantation",
+        empreintes=dict(entree_a["empreintes"]),
+        origine="trone",
+        donnees=dict(entree_a["donnees"]),
+    )
+    with pytest.raises(ErreurTrone) as exc_transp:
+        verifier_promotion(cfg, "exp-cible-b")
+    assert exc_transp.value.code == "SIGNATURE_INVALIDE"
+
+    # 2. Empreintes de l'entrée altérées (ne correspondent plus à decision_signee)
+    signataire_git = SignataireCleFichier(env_trone["cle_privee"], namespace="git")
+    cle_fp = empreinte_cle_publique(cfg.cle_publique)
+
+    def _ajouter_cas(
+        ident: str,
+        *,
+        type_entree: str = "promotion",
+        namespace_entree: str = "forge-trone",
+        principal_entree: str | None = None,
+        cle_fp_entree: str | None = None,
+        schema_version: Any = 1,
+        decision: str = "promouvoir",
+        empreintes_override: dict[str, Any] | None = None,
+        signer_impl: Any = None,
+    ) -> None:
+        ds = {
+            "schema_version": schema_version,
+            "experience": ident,
+            "cartouche": "tests-python",
+            "decision": decision,
+            "champion_empreinte": v1,
+            "challenger_empreinte": v2,
+            "epreuve_empreinte": env_trone["epreuve_sha"],
+            "tests_empreinte": v2,
+            "verdict_sha256": "a" * 64,
+            "ts_utc": "2026-12-18T03:00:00Z",
+        }
+        sig = (signer_impl or signataire).signer(json_canonique(ds))
+        emp = (
+            empreintes_override
+            if empreintes_override is not None
+            else {
+                "champion": v1,
+                "challenger": v2,
+                "epreuve": env_trone["epreuve_sha"],
+                "tests": v2,
+                "verdict_sha256": "a" * 64,
+            }
+        )
+        reg.ajouter_si_absent(
+            type=type_entree,
+            id=f"forge:promotion:{ident}",
+            objet=f"Cas {ident}",
+            empreintes=emp,
+            origine="trone",
+            donnees={
+                "decision_signee": ds,
+                "signature": sig,
+                "principal": principal_entree if principal_entree is not None else cfg.principal,
+                "cle_empreinte": cle_fp_entree if cle_fp_entree is not None else cle_fp,
+                "namespace": namespace_entree,
+            },
+        )
+
+    # 2a. type != "promotion"
+    _ajouter_cas("exp-bad-type", type_entree="decision")
+    # 2b. namespace != "forge-trone" (même signé validement sous namespace "git")
+    _ajouter_cas("exp-bad-ns", namespace_entree="git", signer_impl=signataire_git)
+    # 2c. principal != cfg.principal
+    _ajouter_cas("exp-bad-princ", principal_entree="autre@forge.local")
+    # 2d. cle_empreinte != empreinte(cfg.cle_publique)
+    _ajouter_cas("exp-bad-fp", cle_fp_entree="SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    # 2e. schema_version != 1
+    _ajouter_cas("exp-bad-schema", schema_version=2)
+    # 2f. decision != "promouvoir"
+    _ajouter_cas("exp-bad-decision", decision="rejeter")
+    # 2g. empreintes de l'entrée différentes de decision_signee
+    _ajouter_cas(
+        "exp-bad-emp",
+        empreintes_override={
+            "champion": v1,
+            "challenger": env_trone["sha_v3"],
+            "epreuve": env_trone["epreuve_sha"],
+            "tests": v2,
+            "verdict_sha256": "a" * 64,
+        },
+    )
+
+    for mauvais_id in (
+        "exp-bad-type",
+        "exp-bad-ns",
+        "exp-bad-princ",
+        "exp-bad-fp",
+        "exp-bad-schema",
+        "exp-bad-decision",
+        "exp-bad-emp",
+    ):
+        with pytest.raises(ErreurTrone) as exc:
+            verifier_promotion(cfg, mauvais_id)
+        assert exc.value.code == "SIGNATURE_INVALIDE", mauvais_id
+
+
+def test_promouvoir_refuse_archives_sans_git_sans_head_ou_registre_non_suivi(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    from dataclasses import replace
+    from tests.conftest import git
+
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+    _ecrire_champion(cfg, "tests-python", depot, v1)
+    creer_experience(
+        env_trone["labo"],
+        "exp-git-preflight",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+    )
+    espion = _SignataireEspion()
+
+    # 1. Simple dossier sans .git
+    arch_sans_git = tmp_path / "arch-sans-git"
+    (arch_sans_git / "registre").mkdir(parents=True)
+    (arch_sans_git / "registre" / "registre.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(ErreurTrone) as exc1:
+        promouvoir(replace(cfg, archives=arch_sans_git), "exp-git-preflight", champion_attendu=v1, signataire=espion)
+    assert exc1.value.code == "REGISTRE_INVALIDE"
+
+    # 2. Dépôt git initialisé mais sans HEAD (aucun commit)
+    arch_sans_head = tmp_path / "arch-sans-head"
+    (arch_sans_head / "registre").mkdir(parents=True)
+    (arch_sans_head / "registre" / "registre.jsonl").write_text("", encoding="utf-8")
+    git(arch_sans_head, "init", "-b", "main")
+    with pytest.raises(ErreurTrone) as exc2:
+        promouvoir(replace(cfg, archives=arch_sans_head), "exp-git-preflight", champion_attendu=v1, signataire=espion)
+    assert exc2.value.code == "REGISTRE_INVALIDE"
+
+    # 3. Dépôt git avec HEAD mais registre/registre.jsonl non suivi
+    arch_non_suivi = tmp_path / "arch-non-suivi"
+    (arch_non_suivi / "registre").mkdir(parents=True)
+    (arch_non_suivi / "README.md").write_text("# test\n", encoding="utf-8")
+    git(arch_non_suivi, "init", "-b", "main")
+    git(arch_non_suivi, "config", "user.name", "Test")
+    git(arch_non_suivi, "config", "user.email", "test@trone.local")
+    git(arch_non_suivi, "config", "commit.gpgsign", "false")
+    git(arch_non_suivi, "add", "README.md")
+    git(arch_non_suivi, "commit", "-m", "Init sans registre")
+    (arch_non_suivi / "registre" / "registre.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(ErreurTrone) as exc3:
+        promouvoir(replace(cfg, archives=arch_non_suivi), "exp-git-preflight", champion_attendu=v1, signataire=espion)
+    assert exc3.value.code == "REGISTRE_INVALIDE"
+
+    assert espion.appels == 0
