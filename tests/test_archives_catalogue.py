@@ -240,6 +240,9 @@ def test_enregistrer_timeout_signature_tue_groupe_retire_index_lock_et_laisse_de
     )
 
     pids_file = tmp_path / "signer-pids.txt"
+    index_tmp_file = tmp_path / "index-tmp-path.txt"
+    index_reel = archives_dir / ".git" / "index"
+    index_octets_avant = index_reel.read_bytes()
     index_lock = archives_dir / ".git" / "index.lock"
     faux_signataire = tmp_path / "faux-ssh-signer.py"
     faux_signataire.write_text(
@@ -255,10 +258,13 @@ from pathlib import Path
 enfant = subprocess.Popen(
     [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
 )
-# Simule un verrou index.lock posé pendant ce commit si git ne l'a pas déjà posé
-lock = Path({str(index_lock)!r})
-if not lock.exists():
-    lock.write_text("lock-cree-par-ce-commit\\n", encoding="utf-8")
+# Vérifie que git commit utilise un index temporaire isolé et simule un verrou dessus
+git_index = os.environ.get("GIT_INDEX_FILE", "")
+Path({str(index_tmp_file)!r}).write_text(git_index, encoding="utf-8")
+if git_index:
+    lock_tmp = Path(git_index + ".lock")
+    if not lock_tmp.exists():
+        lock_tmp.write_text("lock-cree-par-ce-commit\\n", encoding="utf-8")
 Path({str(pids_file)!r}).write_text(f"{{os.getpid()}}\\n{{enfant.pid}}\\n", encoding="utf-8")
 time.sleep(60)
 """,
@@ -288,11 +294,19 @@ time.sleep(60)
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
 
-        # Aucun index.lock laissé sur le dépôt
+        # L'index temporaire isolé et son verrou ont été nettoyés ; aucun verrou sur le dépôt réel
+        index_tmp_str = index_tmp_file.read_text(encoding="utf-8").strip()
+        assert index_tmp_str
+        index_tmp = Path(index_tmp_str)
+        assert index_tmp.resolve() != index_reel.resolve()
+        assert not index_tmp.exists()
+        assert not Path(index_tmp_str + ".lock").exists()
+        assert not index_tmp.parent.exists()
         assert not index_lock.exists()
         assert not list((archives_dir / ".git").glob("next-index-*.lock"))
 
-        # État du dépôt inchangé : pas de nouveau commit, entrée toujours en attente, index propre
+        # État du dépôt et index réel inchangés : pas de nouveau commit, entrée toujours en attente
+        assert index_reel.read_bytes() == index_octets_avant
         assert int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip()) == nb_commits_avant
         assert git(archives_dir, "diff", "--cached", "--name-only").stdout.strip() == ""
         etat = etat_archives(cfg)
@@ -339,4 +353,233 @@ def test_enregistrer_refuse_si_index_lock_preexistant_sans_le_supprimer(
     assert index_lock.read_text(encoding="utf-8") == "autre-git-en-cours\n"
     assert int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip()) == nb_commits_avant
     assert etat_archives(cfg)["entrees_non_commitees"] == 1
+
+
+def test_enregistrer_commit_reussi_a_la_frontiere_du_delai_conclut_succes(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    import os
+    import signal
+    import sys
+    from dataclasses import replace
+
+    cfg = replace(env_trone["cfg"], delai_signature=1)
+    archives_dir: Path = env_trone["archives"]
+
+    reg = Registre(cfg.registre_chemin)
+    reg.ajouter_si_absent(
+        type="decision",
+        id="forge:decision:frontiere-delai-1",
+        objet="Décision signée juste avant expiration du délai",
+        empreintes={},
+        origine="trone",
+    )
+    ancrage_dir = archives_dir / "registre" / "ancrages"
+    ancrage_dir.mkdir(parents=True, exist_ok=True)
+    (ancrage_dir / "frontiere.tsr").write_bytes(b"jeton-frontiere")
+
+    pid_hook_file = tmp_path / "hook-post-commit.pid"
+    hook_post_commit = archives_dir / ".git" / "hooks" / "post-commit"
+    hook_post_commit.parent.mkdir(parents=True, exist_ok=True)
+    hook_post_commit.write_text(
+        f"""#!{sys.executable}
+import os
+import time
+from pathlib import Path
+
+# Le commit est déjà signé et HEAD a déjà avancé ; ce hook maintient le groupe
+# de processus actif jusqu'à l'expiration de communicate(timeout=1).
+Path({str(pid_hook_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(60)
+""",
+        encoding="utf-8",
+    )
+    hook_post_commit.chmod(0o755)
+
+    git(archives_dir, "config", "commit.gpgsign", "true")
+    git(archives_dir, "config", "gpg.format", "ssh")
+    git(archives_dir, "config", "user.signingkey", str(env_trone["cle_privee"]))
+    git(archives_dir, "config", "gpg.ssh.program", "/usr/bin/ssh-keygen")
+
+    head_avant = git(archives_dir, "rev-parse", "HEAD").stdout.strip()
+    nb_commits_avant = int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip())
+
+    try:
+        res = enregistrer(cfg)
+
+        assert res["commite"] is True
+        assert res["envoye"] is True
+        assert res["envoi_en_attente"] is False
+
+        head_apres = git(archives_dir, "rev-parse", "HEAD").stdout.strip()
+        assert head_apres != head_avant
+        assert res["commit"] == head_apres
+        assert int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip()) == nb_commits_avant + 1
+        assert git(archives_dir, "rev-parse", "origin/main").stdout.strip() == head_apres
+
+        # Vérifie que le commit est signé et contient bien l'entrée et l'ancrage attendus
+        assert "-----BEGIN SSH SIGNATURE-----" in git(archives_dir, "cat-file", "-p", "HEAD").stdout
+        fichiers_commites = git(
+            archives_dir, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"
+        ).stdout.splitlines()
+        assert sorted(fichiers_commites) == ["registre/ancrages/frontiere.tsr", "registre/registre.jsonl"]
+        contenu_head = git(archives_dir, "show", "HEAD:registre/registre.jsonl").stdout
+        assert "forge:decision:frontiere-delai-1" in contenu_head
+
+        # Le processus post-commit du groupe a bien été arrêté et récolté
+        assert pid_hook_file.is_file()
+        pid_hook = int(pid_hook_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid_hook, 0)
+
+        # L'état des archives et l'index réel sont propres après succès
+        etat = etat_archives(cfg)
+        assert etat["entrees_non_commitees"] == 0
+        assert etat["ancrages_non_commites"] == 0
+        assert etat["a_enregistrer"] is False
+        assert etat["envoi_en_attente"] is False
+    finally:
+        if pid_hook_file.is_file():
+            texte = pid_hook_file.read_text(encoding="utf-8").strip()
+            if texte.isdigit():
+                try:
+                    os.kill(int(texte), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def test_enregistrer_verrou_apparu_apres_preparation_refuse_avec_index_reel_intact(
+    env_trone: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trone.noyau.archives as archives_mod
+
+    cfg = env_trone["cfg"]
+    archives_dir: Path = env_trone["archives"]
+
+    # Fichier tiers déjà indexé dans l'index réel
+    (archives_dir / "README.md").write_text("# Pré-indexé hors registre\n", encoding="utf-8")
+    git(archives_dir, "add", "README.md")
+
+    # Entrée et ancrage non indexés
+    reg = Registre(cfg.registre_chemin)
+    reg.ajouter_si_absent(
+        type="decision",
+        id="forge:decision:lock-apres-prep",
+        objet="Décision avec verrou apparu après préparation",
+        empreintes={},
+        origine="trone",
+    )
+    ancrage_dir = archives_dir / "registre" / "ancrages"
+    ancrage_dir.mkdir(parents=True, exist_ok=True)
+    (ancrage_dir / "lock-apres-prep.tsr").write_bytes(b"jeton-lock")
+
+    index_reel = archives_dir / ".git" / "index"
+    index_octets_avant = index_reel.read_bytes()
+    diff_cached_avant = git(archives_dir, "diff", "--cached", "--name-status").stdout
+    nb_commits_avant = int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip())
+
+    index_lock = archives_dir / ".git" / "index.lock"
+    vrai_etat = archives_mod.etat_archives
+
+    def _etat_qui_pose_verrou(c: Any) -> dict[str, Any]:
+        resultat = vrai_etat(c)
+        index_lock.write_text("autre-git-apparu-apres-prep\n", encoding="utf-8")
+        return resultat
+
+    monkeypatch.setattr(archives_mod, "etat_archives", _etat_qui_pose_verrou)
+
+    with pytest.raises(ErreurTrone) as exc:
+        enregistrer(cfg)
+
+    assert exc.value.code == "DEJA_EN_COURS"
+    assert "un autre git travaille sur les archives" in exc.value.message.lower()
+
+    # Le verrou apparu n'a pas été supprimé
+    assert index_lock.is_file()
+    assert index_lock.read_text(encoding="utf-8") == "autre-git-apparu-apres-prep\n"
+
+    # L'index réel est strictement intact (aucune trace du registre ni de l'ancrage)
+    assert index_reel.read_bytes() == index_octets_avant
+    assert git(archives_dir, "diff", "--cached", "--name-status").stdout == diff_cached_avant
+    assert int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip()) == nb_commits_avant
+
+
+def test_enregistrer_echec_preserve_etat_pre_indexe_de_l_index_reel(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    import sys
+    from dataclasses import replace
+
+    cfg = replace(env_trone["cfg"], delai_signature=1)
+    archives_dir: Path = env_trone["archives"]
+
+    # Pré-indexe une première entrée du registre, un ancrage et README.md dans l'index réel
+    reg = Registre(cfg.registre_chemin)
+    reg.ajouter_si_absent(
+        type="decision",
+        id="forge:decision:pre-indexee-1",
+        objet="Première entrée pré-indexée",
+        empreintes={},
+        origine="trone",
+    )
+    ancrage_dir = archives_dir / "registre" / "ancrages"
+    ancrage_dir.mkdir(parents=True, exist_ok=True)
+    (ancrage_dir / "pre.tsr").write_bytes(b"jeton-pre")
+    (archives_dir / "README.md").write_text("# README pré-indexé\n", encoding="utf-8")
+    git(archives_dir, "add", "registre/registre.jsonl", "registre/ancrages/pre.tsr", "README.md")
+
+    # Ajoute ensuite une deuxième entrée NON indexée sur disque
+    reg.ajouter_si_absent(
+        type="decision",
+        id="forge:decision:non-indexee-2",
+        objet="Deuxième entrée non indexée",
+        empreintes={},
+        origine="trone",
+    )
+
+    index_reel = archives_dir / ".git" / "index"
+    index_octets_avant = index_reel.read_bytes()
+    registre_index_avant = git(archives_dir, "show", ":registre/registre.jsonl").stdout
+    ancrage_index_avant = git(archives_dir, "show", ":registre/ancrages/pre.tsr").stdout
+    readme_index_avant = git(archives_dir, "show", ":README.md").stdout
+    assert "forge:decision:pre-indexee-1" in registre_index_avant
+    assert "forge:decision:non-indexee-2" not in registre_index_avant
+    nb_commits_avant = int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip())
+
+    # 1) Échec immédiat de git commit (signataire qui refuse)
+    signataire_echec = tmp_path / "signataire-echec.py"
+    signataire_echec.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+    signataire_echec.chmod(0o755)
+
+    git(archives_dir, "config", "commit.gpgsign", "true")
+    git(archives_dir, "config", "gpg.format", "ssh")
+    git(archives_dir, "config", "user.signingkey", str(env_trone["cle_privee"]))
+    git(archives_dir, "config", "gpg.ssh.program", str(signataire_echec))
+
+    with pytest.raises(ErreurTrone) as exc_echec:
+        enregistrer(cfg)
+    assert exc_echec.value.code == "ECHEC_COMMIT"
+
+    assert index_reel.read_bytes() == index_octets_avant
+    assert git(archives_dir, "show", ":registre/registre.jsonl").stdout == registre_index_avant
+    assert git(archives_dir, "show", ":registre/ancrages/pre.tsr").stdout == ancrage_index_avant
+    assert git(archives_dir, "show", ":README.md").stdout == readme_index_avant
+    assert int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip()) == nb_commits_avant
+
+    # 2) Expiration du délai Touch ID (signataire qui bloque)
+    signataire_lent = tmp_path / "signataire-lent.py"
+    signataire_lent.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+    signataire_lent.chmod(0o755)
+    git(archives_dir, "config", "gpg.ssh.program", str(signataire_lent))
+
+    with pytest.raises(ErreurTrone) as exc_timeout:
+        enregistrer(cfg)
+    assert exc_timeout.value.code == "TOUCH_ID_EXPIRE"
+
+    assert index_reel.read_bytes() == index_octets_avant
+    assert git(archives_dir, "show", ":registre/registre.jsonl").stdout == registre_index_avant
+    assert git(archives_dir, "show", ":registre/ancrages/pre.tsr").stdout == ancrage_index_avant
+    assert git(archives_dir, "show", ":README.md").stdout == readme_index_avant
+    assert int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip()) == nb_commits_avant
+
 

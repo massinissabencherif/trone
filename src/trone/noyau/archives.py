@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +29,20 @@ _CHEMIN_ANCRAGES = "registre/ancrages"
 _FICHIER_MARQUEUR_ENVOI = "archives-envoi-attente.json"
 
 
-def _git(racine: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def _git(
+    racine: Path,
+    *args: str,
+    timeout: int = 30,
+    env: dict[str, str] | None = None,
+    input_data: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     try:
         return executer_avec_groupe(
             ["git", "-C", str(racine), *args],
+            input_data=input_data,
             timeout=timeout,
             text=True,
+            env=env,
         )
     except TimeoutGroupeExpire as exc:
         raise ErreurTrone("ECHEC_GIT", f"Commande git expirée ({args[0]}).") from exc
@@ -218,7 +229,7 @@ def _chemins_autorises_modifies(racine: Path) -> list[str]:
         cibles.append(_CHEMIN_ANCRAGES)
     if not cibles:
         return []
-    statut = _git(racine, "status", "--porcelain", "-uall", "--", *cibles)
+    statut = _git(racine, "--no-optional-locks", "status", "--porcelain", "-uall", "--", *cibles)
     if statut.returncode != 0 or not statut.stdout.strip():
         return []
     chemins: list[str] = []
@@ -229,7 +240,70 @@ def _chemins_autorises_modifies(racine: Path) -> list[str]:
                 chemin = chemin.split(" -> ", 1)[1].strip().strip('"')
             if _est_chemin_registre(chemin):
                 chemins.append(chemin)
-    return chemins
+    return list(dict.fromkeys(chemins))
+
+
+def _commit_attendu_present(
+    racine: Path,
+    *,
+    head_avant: str,
+    arbre_attendu: str,
+) -> bool:
+    """Vérifie après arrêt/récolte que HEAD a avancé d'un commit contenant exactement l'arbre attendu."""
+    res_head = _git(racine, "rev-parse", "--verify", "--quiet", "HEAD")
+    if res_head.returncode != 0:
+        return False
+    head_apres = res_head.stdout.strip()
+    if not head_apres or head_apres == head_avant:
+        return False
+
+    res_parent = _git(racine, "rev-parse", "--verify", "--quiet", f"{head_apres}^")
+    if res_parent.returncode != 0 or res_parent.stdout.strip() != head_avant:
+        return False
+
+    res_arbre = _git(racine, "rev-parse", "--verify", "--quiet", f"{head_apres}^{{tree}}")
+    if res_arbre.returncode != 0 or res_arbre.stdout.strip() != arbre_attendu:
+        return False
+
+    return True
+
+
+def _synchroniser_index_reel(
+    racine: Path,
+    *,
+    commit: str,
+    chemins: list[str],
+    index_lock: Path,
+) -> None:
+    """Met à jour dans l'index réel uniquement les chemins qui viennent d'être commités."""
+    if not chemins or index_lock.exists():
+        return
+    try:
+        res_ls = _git(racine, "ls-tree", "-r", "-z", commit, "--", *chemins)
+        if res_ls.returncode != 0:
+            return
+        presents: set[str] = set()
+        entrees_index: list[str] = []
+        for bloc in res_ls.stdout.split("\0"):
+            if not bloc:
+                continue
+            entrees_index.append(bloc)
+            if "\t" in bloc:
+                presents.add(bloc.split("\t", 1)[1])
+        if entrees_index:
+            _git(
+                racine,
+                "update-index",
+                "-z",
+                "--index-info",
+                input_data="\0".join(entrees_index) + "\0",
+            )
+        absents = [c for c in chemins if c not in presents]
+        if absents:
+            _git(racine, "update-index", "--force-remove", "--", *absents)
+        _git(racine, "update-index", "-q", "--refresh")
+    except ErreurTrone:
+        pass
 
 
 def etat_archives(cfg: Config) -> dict[str, Any]:
@@ -264,7 +338,7 @@ def etat_archives(cfg: Config) -> dict[str, Any]:
 
     entrees_non_commitees = _compter_entrees_non_commitees(cfg, nb_entrees)
 
-    statut = _git(cfg.archives, "status", "--porcelain", "-uall")
+    statut = _git(cfg.archives, "--no-optional-locks", "status", "--porcelain", "-uall")
     ancrages_non_commites = 0
     registre_modifie = False
     autres: list[str] = []
@@ -303,7 +377,7 @@ def etat_archives(cfg: Config) -> dict[str, Any]:
 
 
 def enregistrer(cfg: Config) -> dict[str, Any]:
-    """Vérifie Archives, stage uniquement registre + ancrages, commite puis pousse séparément."""
+    """Vérifie Archives, commite registre + ancrages via un index temporaire isolé puis pousse."""
     with verrou_exclusif(
         cfg.verrou_archives,
         bloquant=False,
@@ -337,97 +411,125 @@ def enregistrer(cfg: Config) -> dict[str, Any]:
                 {"envoi_en_attente": en_attente},
             )
 
-        # Stage uniquement les fichiers du registre et des ancrages
-        res_add = _git(cfg.archives, "add", "--", *chemins)
-        if res_add.returncode != 0:
-            raise ErreurTrone(
-                "ECHEC_COMMIT",
-                "Impossible d'indexer le registre dans Git.",
-                {"stderr": res_add.stderr.strip()},
-            )
+        res_head_avant = _git(cfg.archives, "rev-parse", "--verify", "HEAD")
+        if res_head_avant.returncode != 0 or not res_head_avant.stdout.strip():
+            raise ErreurTrone("ARCHIVES_INVALIDE", "Le dépôt Archives n'a pas de commit HEAD.")
+        head_avant = res_head_avant.stdout.strip()
+        arbre_avant = _git(cfg.archives, "rev-parse", "--verify", f"{head_avant}^{{tree}}").stdout.strip()
 
-        etat_avant = etat_archives(cfg)
-        nb_entrees = etat_avant["entrees_non_commitees"]
-        nb_ancrages = etat_avant["ancrages_non_commites"]
-        details_msg: list[str] = []
-        if nb_entrees:
-            details_msg.append(f"{nb_entrees} entrée(s)")
-        if nb_ancrages:
-            details_msg.append(f"{nb_ancrages} ancrage(s)")
-        resume_msg = ", ".join(details_msg) if details_msg else "mise à jour"
-        message_commit = f"Enregistrement registre ({resume_msg})"
-
-        # Vérifie une seconde fois juste avant le commit qu'aucun index.lock préexistant n'est apparu
-        index_lock_avant = index_lock.exists()
-        if index_lock_avant:
-            raise ErreurTrone(
-                "DEJA_EN_COURS",
-                "Enregistrement refusé : un autre git travaille sur les Archives.",
-                {"verrou_git": str(index_lock)},
-            )
-        next_locks_avant = {p.name for p in git_dir.glob("next-index-*.lock")}
-
-        # Commit uniquement les chemins autorisés (la signature suit la config git du dépôt)
-        cmd_commit = [
-            "git",
-            "-C",
-            str(cfg.archives),
-            "commit",
-            "--only",
-            "-m",
-            message_commit,
-            "--",
-            *chemins,
-        ]
+        dossier_index_tmp = Path(tempfile.mkdtemp(prefix="trone-index-"))
+        index_tmp = dossier_index_tmp / "index"
+        env_index = {**os.environ, "GIT_INDEX_FILE": str(index_tmp)}
+        groupe_mort = True
         try:
-            res_commit = executer_avec_groupe(
-                cmd_commit,
-                timeout=cfg.delai_signature,
-                text=True,
-            )
-        except TimeoutGroupeExpire as exc:
-            if not index_lock_avant and exc.groupe_mort:
-                try:
-                    index_lock.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                for candidat_lock in git_dir.glob("next-index-*.lock"):
-                    if candidat_lock.name not in next_locks_avant:
-                        try:
-                            candidat_lock.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-            try:
-                _git(cfg.archives, "reset", "-q", "HEAD", "--", *chemins)
-            except ErreurTrone:
-                pass
-            raise ErreurTrone(
-                "TOUCH_ID_EXPIRE",
-                "Touch ID non confirmé à temps : rien n'a été enregistré.",
-                {"delai": cfg.delai_signature},
-            ) from exc
-        except OSError as exc:
-            try:
-                _git(cfg.archives, "reset", "-q", "HEAD", "--", *chemins)
-            except ErreurTrone:
-                pass
-            raise ErreurTrone(
-                "ECHEC_COMMIT",
-                f"Impossible d'exécuter git commit : {exc}",
-            ) from exc
+            # Prépare un index temporaire isolé (HEAD + uniquement les chemins autorisés)
+            # afin de ne jamais altérer l'index réel de l'utilisateur en cas d'échec ou de refus.
+            res_read = _git(cfg.archives, "read-tree", head_avant, env=env_index)
+            if res_read.returncode != 0:
+                raise ErreurTrone(
+                    "ECHEC_COMMIT",
+                    "Impossible de préparer l'index temporaire dans Git.",
+                    {"stderr": res_read.stderr.strip()},
+                )
+            res_add = _git(cfg.archives, "add", "--", *chemins, env=env_index)
+            if res_add.returncode != 0:
+                raise ErreurTrone(
+                    "ECHEC_COMMIT",
+                    "Impossible d'indexer le registre dans Git.",
+                    {"stderr": res_add.stderr.strip()},
+                )
+            res_tree = _git(cfg.archives, "write-tree", env=env_index)
+            if res_tree.returncode != 0 or not res_tree.stdout.strip():
+                raise ErreurTrone(
+                    "ECHEC_COMMIT",
+                    "Impossible de préparer l'arbre du commit dans Git.",
+                    {"stderr": res_tree.stderr.strip()},
+                )
+            arbre_attendu = res_tree.stdout.strip()
+            if arbre_attendu == arbre_avant:
+                avance, _ = _commits_en_avance(cfg.archives)
+                en_attente = avance > 0 or _lire_marqueur_envoi_attente(cfg) is not None
+                raise ErreurTrone(
+                    "RIEN_A_ENREGISTRER",
+                    "Aucune entrée ou ancrage non commité à enregistrer.",
+                    {"envoi_en_attente": en_attente},
+                )
 
-        if res_commit.returncode != 0:
+            etat_avant = etat_archives(cfg)
+            nb_entrees = etat_avant["entrees_non_commitees"]
+            nb_ancrages = etat_avant["ancrages_non_commites"]
+            details_msg: list[str] = []
+            if nb_entrees:
+                details_msg.append(f"{nb_entrees} entrée(s)")
+            if nb_ancrages:
+                details_msg.append(f"{nb_ancrages} ancrage(s)")
+            resume_msg = ", ".join(details_msg) if details_msg else "mise à jour"
+            message_commit = f"Enregistrement registre ({resume_msg})"
+
+            # Vérifie une seconde fois juste avant le commit qu'aucun index.lock n'est apparu
+            if index_lock.exists():
+                raise ErreurTrone(
+                    "DEJA_EN_COURS",
+                    "Enregistrement refusé : un autre git travaille sur les Archives.",
+                    {"verrou_git": str(index_lock)},
+                )
+            if _git(cfg.archives, "rev-parse", "--verify", "HEAD").stdout.strip() != head_avant:
+                raise ErreurTrone(
+                    "DEJA_EN_COURS",
+                    "Enregistrement refusé : un autre git a avancé HEAD pendant la préparation.",
+                )
+
+            # Commit sur l'index temporaire isolé (la signature suit la config git du dépôt)
+            cmd_commit = [
+                "git",
+                "-C",
+                str(cfg.archives),
+                "commit",
+                "-m",
+                message_commit,
+            ]
             try:
-                _git(cfg.archives, "reset", "-q", "HEAD", "--", *chemins)
-            except ErreurTrone:
-                pass
-            raise ErreurTrone(
-                "ECHEC_COMMIT",
-                "Le commit du registre a échoué ou a été refusé.",
-                {"stderr": res_commit.stderr.strip(), "stdout": res_commit.stdout.strip()},
-            )
+                res_commit = executer_avec_groupe(
+                    cmd_commit,
+                    timeout=cfg.delai_signature,
+                    text=True,
+                    env=env_index,
+                )
+            except TimeoutGroupeExpire as exc:
+                groupe_mort = exc.groupe_mort
+                if not _commit_attendu_present(
+                    cfg.archives,
+                    head_avant=head_avant,
+                    arbre_attendu=arbre_attendu,
+                ):
+                    raise ErreurTrone(
+                        "TOUCH_ID_EXPIRE",
+                        "Touch ID non confirmé à temps : rien n'a été enregistré.",
+                        {"delai": cfg.delai_signature},
+                    ) from exc
+            except OSError as exc:
+                raise ErreurTrone(
+                    "ECHEC_COMMIT",
+                    f"Impossible d'exécuter git commit : {exc}",
+                ) from exc
+            else:
+                if res_commit.returncode != 0:
+                    raise ErreurTrone(
+                        "ECHEC_COMMIT",
+                        "Le commit du registre a échoué ou a été refusé.",
+                        {"stderr": res_commit.stderr.strip(), "stdout": res_commit.stdout.strip()},
+                    )
+        finally:
+            if groupe_mort:
+                shutil.rmtree(dossier_index_tmp, ignore_errors=True)
 
         sha = _git(cfg.archives, "rev-parse", "HEAD").stdout.strip()
+        _synchroniser_index_reel(
+            cfg.archives,
+            commit=sha,
+            chemins=chemins,
+            index_lock=index_lock,
+        )
 
         # Push séparé : un échec n'annule pas le commit et ne recommite pas
         res_push = _git(cfg.archives, "push", timeout=60)
