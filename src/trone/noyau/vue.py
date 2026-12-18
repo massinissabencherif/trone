@@ -13,12 +13,12 @@ from typing import Any
 
 from archives.registre import Registre
 
-from ._outils import FUSEAU_PARIS, libelle_variante
+from ._outils import FUSEAU_PARIS
 from . import approbations as _approbations
 from .approbations import Carte
 from .archives import etat_archives
 from .assistant import idees as lister_idees
-from .avancement import avancement, blocages_projet, nettoyer_markdown, prochaine_etape_projet
+from .avancement import avancement, blocages_projet, nettoyer_markdown
 from .config import Config
 from .experiences import lister_experiences
 from .ordres import options_ordres, ordres as lister_ordres
@@ -141,8 +141,71 @@ _NOMBRES_FR_FEM: dict[int, str] = {
 }
 
 _RE_IDENT_STRICT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_RE_DOSSIER_DELEGATION = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})-([A-Za-z0-9_]+)-(.+)$"
+)
+_RE_RAPPORT_TITRE = re.compile(
+    r"^#*\s*Rapport\s+de\s+d[ée]l[ée]gation\s*[—–-]\s*(.+)$",
+    re.IGNORECASE,
+)
+_RE_CHEMIN_TEXTE = re.compile(
+    r"(?:(?:~|\.\.)/[A-Za-z0-9._/@-]+|/(?:Users|home|tmp|var|etc|opt|private)/[A-Za-z0-9._/@-]+|\b[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+/?)"
+)
+
 _RAIL_MAX = 10
+_RAIL_DELEGATIONS_MAX = 4
+_RAIL_QUOI_MAX = 34
 _SEGMENTS_MAX = 3
+_SEGMENT_MAX = 80
+_PHRASE_MAX = 135
+_ENSUITE_MAX = 2
+_LIGNE_STATION_MAX = 32
+_SEUIL_FIGEE = timedelta(minutes=15)
+
+_LIBELLES_BRUTS_JOURNAL: frozenset[str] = frozenset(
+    {
+        "délégation terminée",
+        "delegation terminee",
+        "délégation démarrée",
+        "delegation demarree",
+        "délégation en cours",
+        "delegation en cours",
+        "délégation",
+        "delegation",
+        "session terminée",
+        "session terminee",
+        "session démarrée",
+        "session demarree",
+        "terminée",
+        "terminee",
+        "en cours",
+        "actif",
+        "inactif",
+    }
+)
+
+_STATION_PROJET_HUB: dict[str, str | None] = {
+    "veille-ia": "longue-vue",
+    "veille": "longue-vue",
+    "longue-vue": "longue-vue",
+    "moniteur": "marteau",
+    "labo-moniteur": "marteau",
+    "marteau": "marteau",
+    "hub-mcp": "arsenal",
+    "arsenal": "arsenal",
+    "atelier": "atelier",
+    "enclume": "enclume",
+    "banc": "banc",
+    "archives": "archives",
+    "trone": None,
+    "trône": None,
+    "forge": None,
+    "la forge": None,
+}
+
+_ATTENTES_VIDES: frozenset[str] = frozenset(
+    {"aucune", "aucun", "rien", "néant", "neant", "ras", "—", "-", "(aucune)", "(rien)"}
+)
 
 
 def _est_ident_strict(valeur: Any) -> bool:
@@ -171,6 +234,76 @@ def _accord(n: int, singulier: str, pluriel: str | None = None) -> str:
     if n <= 1:
         return singulier
     return pluriel if pluriel is not None else singulier + "s"
+
+
+def _est_libelle_brut_journal(texte: str) -> bool:
+    norm = " ".join(texte.strip().casefold().split())
+    return not norm or norm in _LIBELLES_BRUTS_JOURNAL
+
+
+def _nettoyer_sans_chemin(valeur: Any) -> str:
+    """Nettoie Markdown, retours à la ligne et chemins de fichiers."""
+    propre = nettoyer_markdown(valeur)
+    if not propre:
+        return ""
+    # Ne garde jamais un paragraphe multi-lignes : prend le texte aplati
+    propre = " ".join(propre.split())
+    propre = _RE_CHEMIN_TEXTE.sub("", propre)
+    propre = re.sub(r"\s{2,}", " ", propre).strip(" ·:,-")
+    return propre
+
+
+def _tronquer(texte: str, limite: int) -> str:
+    """Borne strictement un libellé à `limite` caractères avec coupe propre."""
+    propre = " ".join(texte.split()).strip()
+    if len(propre) <= limite:
+        return propre
+    if limite <= 1:
+        return propre[:limite]
+    coupe = propre[: limite - 1]
+    if " " in coupe and len(coupe.rsplit(" ", 1)[0]) >= max(6, limite // 2):
+        coupe = coupe.rsplit(" ", 1)[0]
+    coupe = coupe.rstrip(" ,;:-·(")
+    if not coupe:
+        coupe = propre[: limite - 1].rstrip()
+    return coupe + "…"
+
+
+def _segment_borne(texte: str, suite: str, *, limite: int = _SEGMENT_MAX) -> tuple[str, str]:
+    """Garantit len(texte) + len(suite) <= limite sans couper les balises de ponctuation."""
+    t = " ".join(texte.split()).strip()
+    s_prefix = " " if suite.startswith(" ") else ""
+    s_core = " ".join(suite.split()).strip()
+    s = (s_prefix + s_core) if s_core else ""
+    if len(t) + len(s) <= limite:
+        return t, s
+
+    # Réduit d'abord le texte si la suite laisse assez de place
+    dispo_t = limite - len(s)
+    if dispo_t >= 18:
+        if t.endswith("»") and "«" in t:
+            avant, _, dedans = t.partition("«")
+            corps = dedans[:-1].strip()
+            budget_corps = dispo_t - len(avant) - 4  # « + espaces + »
+            if budget_corps >= 6:
+                t = f"{avant}« {_tronquer(corps, budget_corps)} »"
+            else:
+                t = _tronquer(t, dispo_t)
+        else:
+            t = _tronquer(t, dispo_t)
+        if len(t) + len(s) <= limite:
+            return t, s
+
+    # Sinon réduit la suite pour garantir la borne dure
+    dispo_s = max(0, limite - len(t))
+    if dispo_s == 0:
+        return _tronquer(t, limite), ""
+    point_final = "." if s.endswith(".") else ""
+    if point_final and dispo_s >= 3:
+        s = _tronquer(s[:-1], dispo_s - 1) + point_final
+    else:
+        s = _tronquer(s, dispo_s)
+    return t, s
 
 
 def _atelier_disponible() -> bool:
@@ -237,6 +370,24 @@ def _formater_duree(secondes: Any) -> str:
     return f"{heures} h {minutes:02d}"
 
 
+def _formater_depuis(delta: timedelta) -> str:
+    """Formate une durée écoulée en français simple (« 14 min », « 2 h »)."""
+    total_s = max(0, int(delta.total_seconds()))
+    if total_s < 60:
+        return "moins d'1 min"
+    minutes = total_s // 60
+    if minutes < 60:
+        return f"{minutes} min"
+    heures, reste_min = divmod(minutes, 60)
+    if heures >= 2:
+        if reste_min >= 45:
+            heures += 1
+        return f"{heures} h"
+    if reste_min < 15:
+        return "1 h"
+    return f"1 h {reste_min:02d}"
+
+
 def _nom_agent(agent: str) -> str:
     propre = agent.strip()
     if not propre:
@@ -249,11 +400,17 @@ def _nom_agent(agent: str) -> str:
     return correspondances.get(propre.casefold(), propre[0].upper() + propre[1:])
 
 
+def _station_pour_projet_hub(nom_projet: str) -> str | None:
+    """Associe un projet de fiche hub à sa station (trone/forge -> aucune)."""
+    cle = nom_projet.strip().casefold()
+    return _STATION_PROJET_HUB.get(cle)
+
+
 def _station_pour_delegation(deleg: dict[str, Any]) -> str | None:
-    """Déduit la station cible d'une délégation si son chantier en nomme une explicitement."""
+    """Déduit la station cible d'une délégation à partir de son chantier ou de son titre."""
     texte = " ".join(
         str(deleg.get(cle) or "")
-        for cle in ("projet", "resume", "detail")
+        for cle in ("chantier", "projet", "titre")
     ).casefold()
     if not texte.strip():
         return None
@@ -272,106 +429,559 @@ def _station_pour_delegation(deleg: dict[str, Any]) -> str | None:
     return None
 
 
-def _lire_delegations_vigie(
-    cfg: Config, maintenant: datetime
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Lit ~/.labo-ia/journal/ sur les dernières 24 h.
+def _verbe_delegation(deleg: dict[str, Any]) -> str:
+    mode = str(deleg.get("mode") or "").strip().casefold()
+    titre_cf = str(deleg.get("titre") or "").strip().casefold()
+    if mode == "relecture" or titre_cf.startswith("relecture"):
+        return "relit"
+    if mode == "recherche" or titre_cf.startswith("recherche"):
+        return "explore"
+    return "construit"
 
-    Délégation ouverte = statut 'actif' sans 'inactif' ensuite pour la même session/agent.
-    Retourne (ouvertes, terminees).
-    """
-    dossier = cfg.labo / "journal"
-    if not dossier.is_dir():
-        return [], []
 
-    fenetre_debut = maintenant - timedelta(hours=24)
-    fenetre_fin = maintenant + timedelta(minutes=5)
-    date_min = fenetre_debut.date()
-    date_max = fenetre_fin.date()
+def _parser_nom_dossier_delegation(nom: str) -> tuple[datetime | None, str, str]:
+    """Extrait (debut_dt, agent, slug_lisible) depuis YYYY-MM-DD-HHMM-agent-slug."""
+    m = _RE_DOSSIER_DELEGATION.match(nom)
+    if not m:
+        return None, "", ""
+    date_s, hh, mm, agent_raw, slug_raw = m.groups()
+    try:
+        debut_dt = datetime.strptime(f"{date_s} {hh}:{mm}", "%Y-%m-%d %H:%M").replace(
+            tzinfo=FUSEAU_PARIS
+        )
+    except ValueError:
+        debut_dt = None
+    slug_lisible = " ".join(slug_raw.replace("-", " ").replace("_", " ").split()).strip()
+    return debut_dt, agent_raw, slug_lisible
 
-    evenements: list[tuple[datetime, int, dict[str, Any]]] = []
-    index_ordre = 0
 
-    for fichier in sorted(dossier.glob("*.jsonl")):
-        try:
-            date_fichier = datetime.strptime(fichier.stem, "%Y-%m-%d").date()
-        except ValueError:
+def _titre_depuis_rapport_md(fichier: Path) -> str:
+    """Lit la première ligne utile de rapport.md (« Rapport de délégation — <titre> »)."""
+    if not fichier.is_file():
+        return ""
+    try:
+        with fichier.open("r", encoding="utf-8", errors="replace") as flux:
+            for _ in range(5):
+                ligne = flux.readline(512)
+                if not ligne:
+                    break
+                propre = ligne.strip()
+                if not propre:
+                    continue
+                m = _RE_RAPPORT_TITRE.match(propre)
+                if m:
+                    titre = _nettoyer_sans_chemin(m.group(1))
+                    return "" if _est_libelle_brut_journal(titre) else titre
+                if propre.startswith("#"):
+                    titre = _nettoyer_sans_chemin(propre.lstrip("#").strip())
+                    return "" if _est_libelle_brut_journal(titre) else titre
+                break
+    except OSError:
+        return ""
+    return ""
+
+
+def _dossiers_delegations_racines(cfg: Config) -> list[tuple[Path, str]]:
+    """Recense les répertoires pouvant contenir des dossiers de délégations (.equipe, delegations)."""
+    candidats: list[tuple[Path, str]] = []
+    for nom_depot, chemin_depot in sorted(cfg.depots_connus.items()):
+        candidats.append((chemin_depot / ".equipe", nom_depot))
+    candidats.extend(
+        [
+            (cfg.archives / ".equipe", "archives"),
+            (cfg.depot_banc / ".equipe", "banc"),
+            (cfg.hub_mcp / ".equipe", "hub-mcp"),
+            (cfg.hub / ".equipe", ""),
+            (cfg.hub / "delegations", ""),
+            (cfg.labo / "delegations", ""),
+            (cfg.labo / "equipe", ""),
+        ]
+    )
+    vus: set[Path] = set()
+    racines: list[tuple[Path, str]] = []
+    for dossier, chantier in candidats:
+        if not dossier.is_dir():
             continue
-        if date_fichier < date_min or date_fichier > date_max:
-            continue
         try:
-            contenu = fichier.read_text(encoding="utf-8")
+            resolu = dossier.resolve()
         except OSError:
             continue
-        for brute in contenu.splitlines():
-            ligne = brute.strip()
-            if not ligne:
+        if resolu in vus:
+            continue
+        vus.add(resolu)
+        racines.append((dossier, chantier))
+    return racines
+
+
+def _est_dossier_delegation(dossier: Path) -> bool:
+    if (
+        (dossier / "resultat.json").is_file()
+        or (dossier / "rapport.md").is_file()
+        or (dossier / "consigne.md").is_file()
+    ):
+        return True
+    return bool(_RE_DOSSIER_DELEGATION.match(dossier.name))
+
+
+def _lire_dossier_delegation(
+    dossier: Path, chantier_defaut: str, maintenant: datetime
+) -> dict[str, Any] | None:
+    debut_nom, agent_nom, slug_nom = _parser_nom_dossier_delegation(dossier.name)
+    # Filtre rapide : ignore les dossiers nommés vieux de plus de 48 h
+    if debut_nom is not None and debut_nom < (maintenant - timedelta(hours=48)):
+        return None
+
+    f_res = dossier / "resultat.json"
+    f_rap = dossier / "rapport.md"
+    a_resultat = f_res.is_file()
+    a_rapport = f_rap.is_file()
+
+    ok = True
+    raison = ""
+    titre = ""
+    agent_raw = agent_nom
+    mode = ""
+    chantier = chantier_defaut
+    duree_s: float | None = None
+    debut_dt = debut_nom
+    fin_dt: datetime | None = None
+
+    if a_resultat:
+        try:
+            brut = json.loads(f_res.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            brut = {}
+        if isinstance(brut, dict):
+            if "ok" in brut and isinstance(brut["ok"], bool):
+                ok = brut["ok"]
+            raison = _nettoyer_sans_chemin(brut.get("raison") or "")
+            titre_brut = _nettoyer_sans_chemin(brut.get("titre") or "")
+            if titre_brut and not _est_libelle_brut_journal(titre_brut):
+                titre = titre_brut
+            if isinstance(brut.get("agent"), str) and brut["agent"].strip():
+                agent_raw = brut["agent"].strip()
+            if isinstance(brut.get("mode"), str) and brut["mode"].strip():
+                mode = brut["mode"].strip().casefold()
+            if isinstance(brut.get("chantier"), str) and brut["chantier"].strip():
+                chantier = brut["chantier"].strip()
+            val_duree = brut.get("duree_s")
+            if isinstance(val_duree, (int, float)) and not isinstance(val_duree, bool) and val_duree >= 0:
+                duree_s = float(val_duree)
+            debut_json = _parser_ts(brut.get("debut"))
+            if debut_json is not None:
+                debut_dt = debut_json
+            fin_dt = _parser_ts(brut.get("fin") or brut.get("ts"))
+
+        if fin_dt is None:
+            if debut_dt is not None and duree_s is not None:
+                fin_dt = debut_dt + timedelta(seconds=duree_s)
+            elif debut_dt is not None:
+                fin_dt = debut_dt
+            else:
+                try:
+                    fin_dt = datetime.fromtimestamp(f_res.stat().st_mtime, tz=FUSEAU_PARIS)
+                except OSError:
+                    fin_dt = maintenant
+
+    if not titre and a_rapport:
+        titre = _titre_depuis_rapport_md(f_rap)
+
+    if not titre and slug_nom and not _est_libelle_brut_journal(slug_nom):
+        titre = slug_nom
+
+    if not mode and titre.casefold().startswith("relecture"):
+        mode = "relecture"
+    elif not mode and titre.casefold().startswith("recherche"):
+        mode = "recherche"
+
+    if fin_dt is None and a_rapport:
+        if debut_dt is not None:
+            fin_dt = debut_dt
+        else:
+            try:
+                fin_dt = datetime.fromtimestamp(f_rap.stat().st_mtime, tz=FUSEAU_PARIS)
+            except OSError:
+                fin_dt = maintenant
+
+    return {
+        "nom": dossier.name,
+        "chemin": str(dossier),
+        "a_resultat": a_resultat,
+        "a_rapport": a_rapport,
+        "ok": ok,
+        "raison": raison,
+        "titre": titre,
+        "agent": _nom_agent(agent_raw),
+        "agent_cf": agent_raw.strip().casefold(),
+        "mode": mode,
+        "chantier": chantier,
+        "debut_dt": debut_dt,
+        "fin_dt": fin_dt,
+        "duree_s": duree_s,
+    }
+
+
+def _scanner_dossiers_delegations(cfg: Config, maintenant: datetime) -> dict[str, dict[str, Any]]:
+    """Indexe les dossiers de délégations récents par nom de dossier."""
+    par_nom: dict[str, dict[str, Any]] = {}
+
+    def _enregistrer(entree: Path, chantier: str) -> None:
+        info = _lire_dossier_delegation(entree, chantier, maintenant)
+        if info is None:
+            return
+        nom = info["nom"]
+        precedent = par_nom.get(nom)
+        if precedent is None or (info["a_resultat"] and not precedent["a_resultat"]):
+            par_nom[nom] = info
+
+    for racine, chantier in _dossiers_delegations_racines(cfg):
+        try:
+            enfants = sorted(racine.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for enfant in enfants:
+            if enfant.name.startswith(".") or not enfant.is_dir():
+                continue
+            if _est_dossier_delegation(enfant):
+                _enregistrer(enfant, chantier)
+            elif racine.name == "delegations":
+                # Permet aussi delegations/<chantier>/<date-agent-slug>/
+                try:
+                    petits_enfants = sorted(enfant.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    continue
+                for pe in petits_enfants:
+                    if pe.name.startswith(".") or not pe.is_dir():
+                        continue
+                    if _est_dossier_delegation(pe):
+                        _enregistrer(pe, chantier or enfant.name)
+    return par_nom
+
+
+def _associer_dossier_session(
+    sess: dict[str, Any],
+    dossiers: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Associe une session du journal Vigie à son dossier de délégation sur disque."""
+    # 1. Correspondance directe par nom de session, champ dossier ou detail
+    for candidat in (sess.get("session") or "", sess.get("dossier") or ""):
+        nom = Path(candidat).name if candidat else ""
+        if nom and nom in dossiers:
+            return dossiers[nom]
+    detail = str(sess.get("detail") or "")
+    if detail:
+        for nom, info in dossiers.items():
+            if nom in detail:
+                return info
+
+    # 2. Correspondance par agent + chantier/projet + proximité temporelle (±5 min)
+    agent_cf = str(sess.get("agent_cf") or "")
+    projet_cf = str(sess.get("projet") or "").strip().casefold()
+    debut_sess: datetime = sess["debut_dt"]
+    meilleur: tuple[float, dict[str, Any]] | None = None
+    for info in dossiers.values():
+        if agent_cf and info["agent_cf"] and info["agent_cf"] != agent_cf:
+            continue
+        chantier_cf = str(info.get("chantier") or "").strip().casefold()
+        if projet_cf and chantier_cf and projet_cf != chantier_cf:
+            continue
+        ref_dt = info["debut_dt"] or info["fin_dt"]
+        if ref_dt is None:
+            continue
+        ecart = abs((debut_sess - ref_dt).total_seconds())
+        if ecart <= 300:
+            if meilleur is None or ecart < meilleur[0]:
+                meilleur = (ecart, info)
+    return meilleur[1] if meilleur is not None else None
+
+
+def _charger_delegations(
+    cfg: Config, maintenant: datetime
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Charge et réconcilie le journal Vigie + dossiers de délégations (.equipe / delegations).
+
+    Règle 4 :
+    - titre lu dans resultat.json (`titre`) ou 1re ligne de rapport.md ; jamais `resume` du journal ;
+    - en cours = `actif` sans `inactif` (et sans `resultat.json`) ET dernier événement < 15 min ;
+    - figée = `actif` sans `inactif` (et sans `resultat.json`) ET dernier événement >= 15 min ;
+    - terminée = `resultat.json` présent (ok: true -> réussie, ok: false -> échouée).
+
+    Retourne (en_cours, figees, terminees_reussies, echouees_24h).
+    """
+    fenetre_debut = maintenant - timedelta(hours=24)
+    fenetre_fin = maintenant + timedelta(minutes=5)
+    dossiers = _scanner_dossiers_delegations(cfg, maintenant)
+
+    # 1. Lecture du journal Vigie sur les dernières 24 h
+    evenements: list[tuple[datetime, int, dict[str, Any]]] = []
+    dossier_journal = cfg.labo / "journal"
+    if dossier_journal.is_dir():
+        date_min = fenetre_debut.date()
+        date_max = fenetre_fin.date()
+        index_ordre = 0
+        for fichier in sorted(dossier_journal.glob("*.jsonl")):
+            try:
+                date_fichier = datetime.strptime(fichier.stem, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if date_fichier < date_min or date_fichier > date_max:
                 continue
             try:
-                ev = json.loads(ligne)
-            except json.JSONDecodeError:
+                contenu = fichier.read_text(encoding="utf-8")
+            except OSError:
                 continue
-            if not isinstance(ev, dict):
-                continue
-            agent = str(ev.get("agent") or "").strip()
-            if not agent or agent.casefold() == "trone":
-                continue
-            dt = _parser_ts(ev.get("ts"))
-            if dt is None or dt < fenetre_debut or dt > fenetre_fin:
-                continue
-            evenements.append((dt, index_ordre, ev))
-            index_ordre += 1
+            for brute in contenu.splitlines():
+                ligne = brute.strip()
+                if not ligne:
+                    continue
+                try:
+                    ev = json.loads(ligne)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                agent = str(ev.get("agent") or "").strip()
+                if not agent or agent.casefold() == "trone":
+                    continue
+                dt = _parser_ts(ev.get("ts"))
+                if dt is None or dt < fenetre_debut or dt > fenetre_fin:
+                    continue
+                evenements.append((dt, index_ordre, ev))
+                index_ordre += 1
 
     evenements.sort(key=lambda item: (item[0], item[1]))
 
-    ouvertes_par_cle: dict[tuple[str, str], dict[str, Any]] = {}
-    terminees: list[dict[str, Any]] = []
+    sessions_ouvertes: dict[tuple[str, str], dict[str, Any]] = {}
+    sessions_fermees: list[dict[str, Any]] = []
 
     for dt, _idx, ev in evenements:
         agent = str(ev.get("agent") or "").strip()
         agent_cf = agent.casefold()
         session = str(ev.get("session") or "").strip()
-        projet = nettoyer_markdown(ev.get("projet") or "")
-        resume = nettoyer_markdown(ev.get("resume") or "")
-        detail = nettoyer_markdown(ev.get("detail") or "")
+        projet = _nettoyer_sans_chemin(ev.get("projet") or "")
+        detail = str(ev.get("detail") or "").strip()
+        dossier_ev = str(ev.get("dossier") or "").strip()
+        titre_ev = _nettoyer_sans_chemin(ev.get("titre") or "")
+        if _est_libelle_brut_journal(titre_ev):
+            titre_ev = ""
         statut = str(ev.get("statut") or "").strip().casefold()
-        cle = (agent_cf, session) if session else (agent_cf, (projet or resume).casefold())
+        cle = (agent_cf, session) if session else (agent_cf, projet.casefold())
 
         if statut == "actif":
-            ouvertes_par_cle[cle] = {
-                "agent": _nom_agent(agent),
-                "agent_brut": agent,
-                "session": session,
-                "projet": projet,
-                "resume": resume or projet or _nom_agent(agent),
-                "detail": detail,
-                "ts": dt.isoformat(timespec="seconds"),
-                "dt": dt,
-            }
+            existante = sessions_ouvertes.get(cle)
+            if existante is not None:
+                existante["dernier_dt"] = dt
+                if projet and not existante["projet"]:
+                    existante["projet"] = projet
+                if dossier_ev and not existante["dossier"]:
+                    existante["dossier"] = dossier_ev
+                if detail and not existante["detail"]:
+                    existante["detail"] = detail
+                if titre_ev and not existante["titre"]:
+                    existante["titre"] = titre_ev
+            else:
+                sessions_ouvertes[cle] = {
+                    "agent": _nom_agent(agent),
+                    "agent_cf": agent_cf,
+                    "session": session,
+                    "projet": projet,
+                    "dossier": dossier_ev,
+                    "detail": detail,
+                    "titre": titre_ev,
+                    "debut_dt": dt,
+                    "dernier_dt": dt,
+                }
         elif statut == "inactif":
-            ouverte = ouvertes_par_cle.pop(cle, None)
+            ouverte = sessions_ouvertes.pop(cle, None)
             if ouverte is None and not session:
-                # Si la fermeture ne précise pas la session, ferme la plus ancienne de l'agent
-                cles_agent = [k for k in ouvertes_par_cle if k[0] == agent_cf]
+                cles_agent = [k for k in sessions_ouvertes if k[0] == agent_cf]
                 if cles_agent:
-                    ouverte = ouvertes_par_cle.pop(cles_agent[0])
-            terminees.append(
+                    ouverte = sessions_ouvertes.pop(cles_agent[0])
+            sessions_fermees.append(
                 {
                     "agent": _nom_agent(agent),
-                    "agent_brut": agent,
+                    "agent_cf": agent_cf,
                     "session": session or (ouverte["session"] if ouverte else ""),
                     "projet": projet or (ouverte["projet"] if ouverte else ""),
-                    "resume": resume or (ouverte["resume"] if ouverte else "") or projet or _nom_agent(agent),
+                    "dossier": dossier_ev or (ouverte["dossier"] if ouverte else ""),
                     "detail": detail or (ouverte["detail"] if ouverte else ""),
-                    "ts": dt.isoformat(timespec="seconds"),
-                    "dt": dt,
-                    "debut_dt": ouverte["dt"] if ouverte else dt,
+                    "titre": titre_ev or (ouverte["titre"] if ouverte else ""),
+                    "debut_dt": ouverte["debut_dt"] if ouverte else dt,
+                    "fin_dt": dt,
                 }
             )
+        elif cle in sessions_ouvertes:
+            # Événement intermédiaire de la session (heartbeat / progression)
+            sessions_ouvertes[cle]["dernier_dt"] = dt
 
-    ouvertes = sorted(ouvertes_par_cle.values(), key=lambda d: d["dt"], reverse=True)
-    terminees.sort(key=lambda d: d["dt"])
-    return ouvertes, terminees
+    # 2. Classement des sessions encore ouvertes dans le journal (en cours vs figée vs déjà terminée)
+    en_cours: list[dict[str, Any]] = []
+    figees: list[dict[str, Any]] = []
+
+    for sess in sessions_ouvertes.values():
+        dos = _associer_dossier_session(sess, dossiers)
+        if dos is not None and dos["a_resultat"]:
+            # resultat.json présent -> délégation terminée (même si `inactif` n'a jamais été écrit)
+            continue
+
+        _d_nom, _a_nom, slug_sess = _parser_nom_dossier_delegation(sess["session"])
+        titre = (
+            (dos["titre"] if dos and dos["titre"] else "")
+            or sess["titre"]
+            or (slug_sess if slug_sess and not _est_libelle_brut_journal(slug_sess) else "")
+            or (sess["projet"] if sess["projet"] and not _est_libelle_brut_journal(sess["projet"]) else "")
+            or "une délégation"
+        )
+        mode = (dos["mode"] if dos else "") or (
+            "relecture"
+            if titre.casefold().startswith("relecture")
+            else ("recherche" if titre.casefold().startswith("recherche") else "developpement")
+        )
+        chantier = (dos["chantier"] if dos and dos["chantier"] else "") or sess["projet"]
+        fiche_dl = {
+            "agent": sess["agent"],
+            "session": sess["session"],
+            "projet": sess["projet"],
+            "chantier": chantier,
+            "titre": titre,
+            "mode": mode,
+            "debut_dt": sess["debut_dt"],
+            "dernier_dt": sess["dernier_dt"],
+            "ts": sess["debut_dt"].isoformat(timespec="seconds"),
+        }
+        silence = maintenant - sess["dernier_dt"]
+        if silence < _SEUIL_FIGEE:
+            en_cours.append(fiche_dl)
+        else:
+            figees.append(fiche_dl)
+
+    # 3. Délégations terminées (`resultat.json` présent sur les dernières 24 h)
+    terminees_reussies: list[dict[str, Any]] = []
+    echouees_24h: list[dict[str, Any]] = []
+    dossiers_vus: set[str] = set()
+
+    for nom, info in dossiers.items():
+        if not info["a_resultat"]:
+            continue
+        fin_dt = info["fin_dt"]
+        if fin_dt is None or fin_dt < fenetre_debut or fin_dt > fenetre_fin:
+            continue
+        dossiers_vus.add(nom)
+        titre = info["titre"] or info["chantier"] or "délégation"
+        entree_dl = {
+            "nom": nom,
+            "agent": info["agent"],
+            "chantier": info["chantier"],
+            "projet": info["chantier"],
+            "titre": titre,
+            "mode": info["mode"],
+            "ok": info["ok"],
+            "raison": info["raison"],
+            "debut_dt": info["debut_dt"] or fin_dt,
+            "dt": fin_dt,
+            "ts": fin_dt.isoformat(timespec="seconds"),
+        }
+        if info["ok"] is False:
+            echouees_24h.append(entree_dl)
+        else:
+            terminees_reussies.append(entree_dl)
+
+    # Anciennes délégations fermées (`inactif`) ayant un rapport.md (sans resultat.json)
+    for sess in sessions_fermees:
+        dos = _associer_dossier_session(sess, dossiers)
+        if dos is None or dos["nom"] in dossiers_vus or not dos["a_rapport"] or not dos["titre"]:
+            continue
+        fin_dt = sess["fin_dt"]
+        if fin_dt < fenetre_debut or fin_dt > fenetre_fin:
+            continue
+        dossiers_vus.add(dos["nom"])
+        terminees_reussies.append(
+            {
+                "nom": dos["nom"],
+                "agent": dos["agent"] or sess["agent"],
+                "chantier": dos["chantier"] or sess["projet"],
+                "projet": dos["chantier"] or sess["projet"],
+                "titre": dos["titre"],
+                "mode": dos["mode"],
+                "ok": True,
+                "raison": "",
+                "debut_dt": sess["debut_dt"],
+                "dt": fin_dt,
+                "ts": fin_dt.isoformat(timespec="seconds"),
+            }
+        )
+
+    en_cours.sort(key=lambda d: d["debut_dt"], reverse=True)
+    figees.sort(key=lambda d: d["dernier_dt"])
+    echouees_24h.sort(key=lambda d: d["dt"], reverse=True)
+    terminees_reussies.sort(key=lambda d: d["dt"])
+    return en_cours, figees, terminees_reussies, echouees_24h
+
+
+def _charger_attentes_massi(cfg: Config, av: dict[str, Any]) -> list[dict[str, str]]:
+    """Normalise les attentes de Massi (hub_mcp.avancement ou lecture directe de hub/attentes.md)."""
+    resultat: list[dict[str, str]] = []
+    brutes = av.get("attentes")
+    if isinstance(brutes, list):
+        for item in brutes:
+            if isinstance(item, dict):
+                quoi = _nettoyer_sans_chemin(item.get("quoi") or item.get("titre") or "")
+                pourquoi = _nettoyer_sans_chemin(item.get("pourquoi") or "")
+                quand = _nettoyer_sans_chemin(item.get("quand") or "")
+                if quoi and quoi.casefold() not in _ATTENTES_VIDES:
+                    resultat.append({"quoi": quoi, "pourquoi": pourquoi, "quand": quand})
+            elif isinstance(item, str):
+                quoi = _nettoyer_sans_chemin(item)
+                if quoi and quoi.casefold() not in _ATTENTES_VIDES:
+                    resultat.append({"quoi": quoi, "pourquoi": "", "quand": ""})
+    if resultat:
+        return resultat
+
+    fichier = cfg.hub / "attentes.md"
+    if not fichier.is_file():
+        return []
+    try:
+        contenu = fichier.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    for brute in contenu.splitlines():
+        ligne = brute.strip()
+        if not ligne or ligne.startswith("#") or ligne.startswith("<!--") or ligne.startswith(">"):
+            continue
+        if re.match(r"^[-*]\s+\[[xX]\]", ligne):
+            continue
+        m = re.match(r"^(?:[-*]\s+(?:\[\s\]\s+)?|\d+\.\s+)(.+)$", ligne)
+        if not m:
+            continue
+        quoi = _nettoyer_sans_chemin(m.group(1))
+        if quoi and quoi.casefold() not in _ATTENTES_VIDES:
+            resultat.append({"quoi": quoi, "pourquoi": "", "quand": ""})
+    return resultat
+
+
+def _points_ouverts_par_station(av: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Convertit les blocages des fiches projets du hub en lignes courtes par station (Règle 2)."""
+    par_station: dict[str, list[dict[str, Any]]] = {}
+    for proj in av.get("projets") or []:
+        if not isinstance(proj, dict):
+            continue
+        nb = blocages_projet(proj)
+        if nb <= 0:
+            continue
+        nom = str(proj.get("nom") or "").strip()
+        sid = _station_pour_projet_hub(nom)
+        if sid is None:
+            continue
+        par_station.setdefault(sid, []).append(
+            {
+                "quoi": f"{nb} {_accord(nb, 'point ouvert', 'points ouverts')} dans la fiche",
+                "detail": f"fiche {nom}",
+                "geste": None,
+                "gestes": [],
+                "meta": {"type": "fiche_projet", "projet": nom, "points_ouverts": nb},
+            }
+        )
+    return par_station
 
 
 def _lire_entrees_registre(cfg: Config) -> list[dict[str, Any]]:
@@ -400,11 +1010,23 @@ def _nom_objet_ordre(ordre: dict[str, Any]) -> str:
             return f"{challenger} ({cartouche})"
         return cartouche or challenger or "du Banc"
     if t == "veille":
-        return "la veille"
+        return "Lancer la veille"
     if t == "ancrer":
-        autorite = str(params.get("autorite") or "").strip()
-        return f"l'ancrage ({autorite})" if autorite else "l'ancrage"
+        return "Ancrer le registre"
     return t or "l'ordre"
+
+
+def _libelle_ordre_humain(ordre: dict[str, Any]) -> str:
+    params = ordre.get("params") if isinstance(ordre.get("params"), dict) else {}
+    t = str(ordre.get("type") or "")
+    if t == "veille":
+        return "Lancer la veille"
+    if t == "ancrer":
+        return "Ancrer le registre"
+    if t == "banc":
+        cart = str(params.get("cartouche") or "").strip()
+        return f"Banc {cart}" if cart else "Expérience Banc"
+    return f"Ordre {t}" if t else "Ordre"
 
 
 def _cle_ordre_superposition(ordre: dict[str, Any]) -> tuple[str, str]:
@@ -448,6 +1070,8 @@ class _DonneesVue:
     cartes: list[Carte]
     avertissements_approb: list[str]
     avancement: dict[str, Any]
+    attentes_massi: list[dict[str, str]]
+    points_ouverts_stations: dict[str, list[dict[str, Any]]]
     archives: dict[str, Any]
     entrees_registre: list[dict[str, Any]]
     ordres: list[dict[str, Any]]
@@ -455,8 +1079,10 @@ class _DonneesVue:
     idees: list[dict[str, Any]]
     experiences: list[dict[str, Any]]
     avertissements_exp: list[str]
-    delegations_ouvertes: list[dict[str, Any]]
+    delegations_en_cours: list[dict[str, Any]]
+    delegations_figees: list[dict[str, Any]]
     delegations_terminees: list[dict[str, Any]]
+    delegations_echouees: list[dict[str, Any]]
     atelier_disponible: bool
     avertissements: list[str]
 
@@ -465,13 +1091,15 @@ def _collecter_donnees(cfg: Config, maintenant: datetime | None = None) -> _Donn
     dt_now = _normaliser_maintenant(maintenant)
     cartes, avert_approb = _approbations.file_approbation_avec_avertissements(cfg)
     av = avancement(cfg)
+    attentes_massi = _charger_attentes_massi(cfg, av)
+    points_ouverts = _points_ouverts_par_station(av)
     arch = etat_archives(cfg)
     entrees = _lire_entrees_registre(cfg)
     liste_ordres = lister_ordres(cfg)
     opts = options_ordres(cfg)
     liste_idees = lister_idees(cfg)
     experiences, avert_exp = lister_experiences(cfg)
-    ouvertes, terminees = _lire_delegations_vigie(cfg, dt_now)
+    en_cours_dl, figees_dl, terminees_dl, echouees_dl = _charger_delegations(cfg, dt_now)
 
     avertissements: list[str] = []
     for source in (
@@ -489,6 +1117,8 @@ def _collecter_donnees(cfg: Config, maintenant: datetime | None = None) -> _Donn
         cartes=cartes,
         avertissements_approb=avert_approb,
         avancement=av,
+        attentes_massi=attentes_massi,
+        points_ouverts_stations=points_ouverts,
         archives=arch,
         entrees_registre=entrees,
         ordres=liste_ordres,
@@ -496,8 +1126,10 @@ def _collecter_donnees(cfg: Config, maintenant: datetime | None = None) -> _Donn
         idees=liste_idees,
         experiences=experiences,
         avertissements_exp=avert_exp,
-        delegations_ouvertes=ouvertes,
-        delegations_terminees=terminees,
+        delegations_en_cours=en_cours_dl,
+        delegations_figees=figees_dl,
+        delegations_terminees=terminees_dl,
+        delegations_echouees=echouees_dl,
         atelier_disponible=_atelier_disponible(),
         avertissements=avertissements,
     )
@@ -606,6 +1238,31 @@ def _item_ordre(o: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _experiences_en_echec_24h(
+    d: _DonneesVue, banc_erreurs: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Retourne les expériences en échec (dernières 24 h) non déjà couvertes par un ordre Banc en erreur."""
+    fenetre_debut = d.maintenant - timedelta(hours=24)
+    cartouches_deja = {
+        str((o.get("params") or {}).get("cartouche") or "").strip()
+        for o in banc_erreurs
+        if isinstance(o.get("params"), dict)
+    }
+    resultat: list[dict[str, Any]] = []
+    for exp in d.experiences:
+        statut = str(exp.get("statut") or "").strip().casefold()
+        if statut not in {"erreur", "echouee", "interrompue"}:
+            continue
+        dt = _parser_ts(exp.get("termine_le") or exp.get("cree_le"))
+        if dt is not None and dt < fenetre_debut:
+            continue
+        cart = str(exp.get("cartouche") or "").strip()
+        if cart and cart in cartouches_deja:
+            continue
+        resultat.append(exp)
+    return resultat
+
+
 def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
     en_cours, erreurs, termines = _classer_ordres_recents(d.ordres, d.maintenant)
 
@@ -643,17 +1300,31 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
                 "meta": {"url_externe": art["url"]} if art["url"] else {},
             }
         )
+    lv_items.extend(d.points_ouverts_stations.get("longue-vue", []))
 
     # 2. Atelier (a-venir tant que le paquet atelier n'est pas disponible)
     nb_idees_nouv = sum(1 for i in d.idees if i.get("etat") == "nouvelle")
+    nb_attentes = len(d.attentes_massi)
     at_etat = "pret" if d.atelier_disponible else "a-venir"
     if d.atelier_disponible:
         at_ligne = "prêt"
+    elif nb_attentes > 0:
+        at_ligne = f"{nb_attentes} {_accord(nb_attentes, 'attente')} de Massi"
     elif nb_idees_nouv > 0:
         at_ligne = f"étape 6 · {nb_idees_nouv} {_accord(nb_idees_nouv, 'idée')}"
     else:
         at_ligne = "étape 6"
     at_items: list[dict[str, Any]] = []
+    for att in d.attentes_massi[:6]:
+        at_items.append(
+            {
+                "quoi": att["quoi"],
+                "detail": att["pourquoi"] or "attente de Massi",
+                "geste": None,
+                "gestes": [],
+                "meta": {"type": "attente"},
+            }
+        )
     for idee in d.idees[:8]:
         iid = str(idee.get("id") or "")
         valide = _est_ident_strict(iid)
@@ -690,12 +1361,20 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
                 "meta": {"etat": etat_idee, "ident_valide": valide},
             }
         )
+    at_items.extend(d.points_ouverts_stations.get("atelier", []))
 
-    # 3. Marteau (délégations de la Vigie, dernières 24 h)
-    ma_trav = len(d.delegations_ouvertes)
-    ma_etat = _etat_composite(travaille=ma_trav)
-    if ma_trav == 1:
-        ma_ligne = f"{d.delegations_ouvertes[0]['agent']} au travail"
+    # 3. Marteau (délégations réconciliées : en cours, figées, échouées, terminées)
+    ma_trav = len(d.delegations_en_cours)
+    ma_fig = len(d.delegations_figees)
+    ma_ech = len(d.delegations_echouees)
+    ma_err = ma_fig + ma_ech
+    ma_etat = _etat_composite(erreur=ma_err, travaille=ma_trav)
+    if ma_fig > 0:
+        ma_ligne = f"{ma_fig} {_accord(ma_fig, 'délégation')} {_accord(ma_fig, 'figée')}"
+    elif ma_ech > 0:
+        ma_ligne = f"{ma_ech} {_accord(ma_ech, 'délégation')} en échec"
+    elif ma_trav == 1:
+        ma_ligne = f"{d.delegations_en_cours[0]['agent']} au travail"
     elif ma_trav > 1:
         ma_ligne = f"{ma_trav} délégations en cours"
     elif d.delegations_terminees:
@@ -705,39 +1384,65 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
         ma_ligne = "aucune délégation en cours"
 
     ma_items: list[dict[str, Any]] = []
-    for deleg in d.delegations_ouvertes:
-        heure = deleg["dt"].strftime("%H:%M")
-        detail = f"{deleg['agent']}, depuis {heure}"
-        if deleg["projet"]:
-            detail = f"{deleg['agent']} · {deleg['projet']}, depuis {heure}"
+    for deleg in d.delegations_figees:
+        depuis = _formater_depuis(d.maintenant - deleg["dernier_dt"])
         ma_items.append(
             {
-                "quoi": deleg["resume"],
+                "quoi": deleg["titre"],
+                "detail": f"{deleg['agent']} · sans nouvelles depuis {depuis}",
+                "geste": None,
+                "gestes": [],
+                "meta": {"statut": "figee", "station_cible": _station_pour_delegation(deleg)},
+            }
+        )
+    for deleg in d.delegations_echouees[:4]:
+        detail_echec = f"{deleg['agent']} · échec"
+        if deleg.get("raison"):
+            detail_echec += f" ({_tronquer(deleg['raison'], 40)})"
+        ma_items.append(
+            {
+                "quoi": deleg["titre"],
+                "detail": detail_echec,
+                "geste": None,
+                "gestes": [],
+                "meta": {"statut": "echec", "station_cible": _station_pour_delegation(deleg)},
+            }
+        )
+    for deleg in d.delegations_en_cours:
+        depuis = _formater_depuis(d.maintenant - deleg["debut_dt"])
+        detail = f"{deleg['agent']}, depuis {depuis}"
+        if deleg.get("chantier"):
+            detail = f"{deleg['agent']} · {deleg['chantier']}, depuis {depuis}"
+        ma_items.append(
+            {
+                "quoi": deleg["titre"],
                 "detail": detail,
                 "geste": None,
                 "gestes": [],
                 "meta": {"statut": "actif", "station_cible": _station_pour_delegation(deleg)},
             }
         )
-    if not ma_items:
-        for deleg in reversed(d.delegations_terminees[-4:]):
-            heure = deleg["dt"].strftime("%H:%M")
-            ma_items.append(
-                {
-                    "quoi": deleg["resume"],
-                    "detail": f"{deleg['agent']}, terminée à {heure}",
-                    "geste": None,
-                    "gestes": [],
-                    "meta": {"statut": "inactif"},
-                }
-            )
+    # Les délégations terminées vont toujours dans la lentille du Marteau (et jamais dans la phrase)
+    for deleg in reversed(d.delegations_terminees[-4:]):
+        heure = deleg["dt"].strftime("%H:%M")
+        ma_items.append(
+            {
+                "quoi": deleg["titre"],
+                "detail": f"{deleg['agent']}, terminée à {heure}",
+                "geste": None,
+                "gestes": [],
+                "meta": {"statut": "terminee"},
+            }
+        )
+    ma_items.extend(d.points_ouverts_stations.get("marteau", []))
 
     # 4. Enclume (ordres Banc / missions dans le bac à sable)
     banc_en_cours = _filtrer(en_cours, "banc")
     banc_erreurs = _filtrer(erreurs, "banc")
     banc_termines = _filtrer(termines, "banc")
+    exp_erreurs = _experiences_en_echec_24h(d, banc_erreurs)
     en_trav = len(banc_en_cours)
-    en_err = len(banc_erreurs)
+    en_err = len(banc_erreurs) + len(exp_erreurs)
     en_etat = _etat_composite(erreur=en_err, travaille=en_trav)
     if en_err:
         en_ligne = f"{en_err} {_accord(en_err, 'mission')} en échec"
@@ -751,6 +1456,18 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
     en_items: list[dict[str, Any]] = []
     for o in banc_erreurs + banc_en_cours + banc_termines[:4]:
         en_items.append(_item_ordre(o))
+    for exp in exp_erreurs[:3]:
+        dt_exp = _parser_ts(exp.get("termine_le") or exp.get("cree_le"))
+        heure_exp = dt_exp.strftime("%H:%M") if dt_exp else ""
+        en_items.append(
+            {
+                "quoi": f"Mission {exp.get('cartouche') or exp.get('id')}",
+                "detail": ", ".join(m for m in ("en échec", heure_exp) if m),
+                "geste": None,
+                "gestes": [],
+                "meta": {"experience": exp.get("id"), "statut": "erreur"},
+            }
+        )
     if not en_items and d.experiences:
         derniere = d.experiences[0]
         dt_exp = _parser_ts(derniere.get("termine_le") or derniere.get("cree_le"))
@@ -765,6 +1482,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
                 "meta": {"experience": derniere.get("id")},
             }
         )
+    en_items.extend(d.points_ouverts_stations.get("enclume", []))
 
     # 5. Banc d'essai (file d'approbation + champions)
     cartes_err = [c for c in d.cartes if c.etat == "en_erreur"]
@@ -890,6 +1608,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
                     "meta": {"cartouche": c_info["nom"]},
                 }
             )
+    ba_items.extend(d.points_ouverts_stations.get("banc", []))
 
     ba_geste_station: dict[str, Any] | None = None
     if len(cartes_deja) >= 1 and not cartes_a_decider:
@@ -963,7 +1682,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
             heure_ent = _formater_date_courte(dt_ent)
             ar_items.append(
                 {
-                    "quoi": str(ent.get("objet") or ent.get("id") or "Entrée du registre"),
+                    "quoi": _nettoyer_sans_chemin(ent.get("objet") or "") or "Entrée du registre",
                     "detail": ", ".join(m for m in (str(ent.get("type") or ""), heure_ent) if m),
                     "geste": None,
                     "gestes": [],
@@ -974,7 +1693,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
         ar_items.append(
             {
                 "quoi": f"{nb_ancr_nc} {_accord(nb_ancr_nc, 'preuve')} d'ancrage non enregistrée",
-                "detail": "registre/ancrages/",
+                "detail": "ancrages en attente de validation",
                 "geste": None,
                 "gestes": [],
                 "meta": {"type": "ancrage"},
@@ -1015,7 +1734,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
         ar_items.append(
             {
                 "quoi": "Dernier ancrage",
-                "detail": _formater_date_courte(dt_an) or str(dernier_ancrage.get("objet") or ""),
+                "detail": _formater_date_courte(dt_an) or _nettoyer_sans_chemin(dernier_ancrage.get("objet") or ""),
                 "geste": None,
                 "gestes": [],
                 "meta": {"type": "ancrage"},
@@ -1032,6 +1751,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
                 "meta": {},
             }
         )
+    ar_items.extend(d.points_ouverts_stations.get("archives", []))
 
     ar_geste_station: dict[str, Any] | None = None
     if arch.get("a_enregistrer") and not ar_problemes:
@@ -1056,7 +1776,9 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
             "payload": {},
         }
 
-    # 7. Arsenal (toujours a-venir en v0.2)
+    # 7. Arsenal (toujours a-venir en v0.2 ; reçoit les points ouverts de hub-mcp dans sa lentille)
+    ars_items = list(d.points_ouverts_stations.get("arsenal", []))
+
     def _pack(
         sid: str,
         *,
@@ -1077,7 +1799,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
             "travaille": travaille,
             "attend": attend,
             "erreur": erreur,
-            "ligne": ligne,
+            "ligne": _tronquer(ligne, _LIGNE_STATION_MAX),
             "items": items,
             "geste": geste,
         }
@@ -1103,6 +1825,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
             ligne=ma_ligne,
             items=ma_items,
             travaille=ma_trav,
+            erreur=ma_err,
         ),
         "enclume": _pack(
             "enclume",
@@ -1136,13 +1859,13 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
             "arsenal",
             etat="a-venir",
             ligne="étape 12",
-            items=[],
+            items=ars_items,
         ),
     }
 
 
 def _construire_flux(d: _DonneesVue) -> list[list[str]]:
-    """Couples réels [source, cible] dérivés uniquement de l'activité en cours."""
+    """Couples réels [source, cible] dérivés uniquement de l'activité réellement en cours."""
     couples: list[list[str]] = []
     vus: set[tuple[str, str]] = set()
 
@@ -1152,8 +1875,8 @@ def _construire_flux(d: _DonneesVue) -> list[list[str]]:
         vus.add((src, dst))
         couples.append([src, dst])
 
-    # Délégations en cours ciblant une station connue (ex. chantier atelier -> marteau -> atelier)
-    for deleg in d.delegations_ouvertes:
+    # Délégations réellement en cours ciblant une station connue
+    for deleg in d.delegations_en_cours:
         cible = _station_pour_delegation(deleg)
         if cible is not None:
             _ajouter("marteau", cible)
@@ -1168,8 +1891,8 @@ def _construire_flux(d: _DonneesVue) -> list[list[str]]:
 
 
 def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
-    """Phrase-instrument : au plus 3 segments triés par priorité + « Ensuite : … »."""
-    en_cours, erreurs, termines = _classer_ordres_recents(d.ordres, d.maintenant)
+    """Phrase-instrument : segments <= 80 car., phrase <= 3 lignes (1440 px), Ensuite <= 2 éléments."""
+    en_cours, erreurs, _termines = _classer_ordres_recents(d.ordres, d.maintenant)
     candidats: list[tuple[int, int, dict[str, Any]]] = []
     rang_insertion = 0
 
@@ -1183,148 +1906,165 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
         resume_ensuite: str | None = None,
     ) -> None:
         nonlocal rang_insertion
+        t_borne, s_borne = _segment_borne(texte, suite, limite=_SEGMENT_MAX)
         chaine = list(dict.fromkeys(lies if lies else [station]))
         if station not in chaine:
             chaine.append(station)
+        ensuite_propre = _tronquer(resume_ensuite or t_borne, 58)
         candidats.append(
             (
                 _PRIORITE_ARBITRE[type_seg],
                 rang_insertion,
                 {
-                    "texte": texte,
-                    "suite": suite,
+                    "texte": t_borne,
+                    "suite": s_borne,
                     "station": station,
                     "type": type_seg,
                     "lies": chaine,
-                    "_ensuite": resume_ensuite or texte,
+                    "_ensuite": ensuite_propre,
                 },
             )
         )
         rang_insertion += 1
 
-    # ── 1. BLOCAGES ──────────────────────────────────────────────────────────
+    # ── 1. BLOCAGES (Règle 2 uniquement : ordres en erreur, Enclume, délégations échouées ou figées)
     banc_err = [o for o in erreurs if o.get("type") == "banc"]
-    if banc_err:
-        if len(banc_err) == 1:
-            objet = _nom_objet_ordre(banc_err[0])
-            _ajouter_seg(
-                "blocage",
-                texte=f"L'expérience {objet} est bloquée",
-                suite=" : son exécution a échoué dans l'Enclume, vérifie la sortie ou relance-la.",
-                station="enclume",
-                lies=["banc", "enclume"],
-                resume_ensuite=f"l'expérience {objet} est en échec dans l'Enclume",
-            )
+    exp_err = _experiences_en_echec_24h(d, banc_err)
+    nb_enclume_err = len(banc_err) + len(exp_err)
+    if nb_enclume_err == 1:
+        if banc_err:
+            objet = _tronquer(_nom_objet_ordre(banc_err[0]), 24)
         else:
-            n = len(banc_err)
-            noms = ", ".join(dict.fromkeys(_nom_objet_ordre(o) for o in banc_err[:2]))
-            _ajouter_seg(
-                "blocage",
-                texte=f"{_nombre_fr(n, feminin=True)} expériences ({noms}) sont bloquées",
-                suite=" : leurs tests échouent dans l'Enclume, vérifie les sorties.",
-                station="enclume",
-                lies=["banc", "enclume"],
-                resume_ensuite=f"{n} expériences en échec dans l'Enclume",
-            )
+            objet = _tronquer(str(exp_err[0].get("cartouche") or "Enclume"), 24)
+        _ajouter_seg(
+            "blocage",
+            texte=f"La mission {objet} a échoué",
+            suite=" dans l'Enclume : regarde la sortie.",
+            station="enclume",
+            lies=["banc", "enclume"],
+            resume_ensuite=f"mission {objet} en échec dans l'Enclume",
+        )
+    elif nb_enclume_err > 1:
+        _ajouter_seg(
+            "blocage",
+            texte=f"{_nombre_fr(nb_enclume_err, feminin=True)} missions ont échoué",
+            suite=" dans l'Enclume : regarde les sorties.",
+            station="enclume",
+            lies=["banc", "enclume"],
+            resume_ensuite=f"{nb_enclume_err} missions en échec dans l'Enclume",
+        )
 
     veille_err = [o for o in erreurs if o.get("type") == "veille"]
     if veille_err:
         _ajouter_seg(
             "blocage",
-            texte="La veille est bloquée",
-            suite=" : la dernière collecte a échoué dans la Longue-vue, relance-la.",
+            texte="L'ordre « Lancer la veille » a échoué",
+            suite=" : relance ou regarde l'erreur.",
             station="longue-vue",
             lies=["longue-vue"],
-            resume_ensuite="la veille a échoué dans la Longue-vue",
+            resume_ensuite="l'ordre « Lancer la veille » a échoué",
         )
 
-    arch = d.archives
     ancrer_err = [o for o in erreurs if o.get("type") == "ancrer"]
-    if arch.get("problemes") or ancrer_err:
-        detail_ar = (
-            "l'ancrage a échoué"
-            if ancrer_err and not arch.get("problemes")
-            else "une anomalie empêche l'enregistrement"
-        )
+    if ancrer_err:
         _ajouter_seg(
             "blocage",
-            texte="Les Archives sont bloquées",
-            suite=f" : {detail_ar}, vérifie le dépôt dans les Archives.",
+            texte="L'ordre « Ancrer le registre » a échoué",
+            suite=" : relance ou regarde l'erreur.",
             station="archives",
             lies=["archives"],
-            resume_ensuite="les Archives demandent une vérification",
+            resume_ensuite="l'ordre « Ancrer le registre » a échoué",
         )
 
-    cartes_err = [c for c in d.cartes if c.etat == "en_erreur"]
-    if cartes_err:
-        if len(cartes_err) == 1:
-            nom_obj = _nom_objet_carte(cartes_err[0])
+    autres_err = [o for o in erreurs if o.get("type") not in {"banc", "veille", "ancrer"}]
+    if autres_err:
+        lib = _tronquer(_libelle_ordre_humain(autres_err[0]), 24)
+        _ajouter_seg(
+            "blocage",
+            texte=f"L'ordre « {lib} » a échoué",
+            suite=" : relance ou regarde l'erreur.",
+            station="enclume",
+            lies=["enclume"],
+            resume_ensuite=f"l'ordre « {lib} » a échoué",
+        )
+
+    if d.delegations_echouees:
+        if len(d.delegations_echouees) == 1:
+            dl_ec = d.delegations_echouees[0]
+            titre_ec = _tronquer(dl_ec["titre"], 24)
+            cible_ec = _station_pour_delegation(dl_ec)
+            lies_ec = ["marteau", cible_ec] if cible_ec else ["marteau"]
             _ajouter_seg(
                 "blocage",
-                texte=f"La promotion de {nom_obj} est bloquée",
-                suite=" : vérifie le champion ou réessaie dans le Banc d'essai.",
-                station="banc",
-                lies=["banc"],
-                resume_ensuite=f"la promotion de {nom_obj} est bloquée dans le Banc d'essai",
+                texte=f"« {titre_ec} » a échoué",
+                suite=" dans le Marteau : regarde le rapport.",
+                station="marteau",
+                lies=lies_ec,
+                resume_ensuite=f"délégation « {titre_ec} » en échec",
             )
         else:
-            n = len(cartes_err)
+            n_ec = len(d.delegations_echouees)
             _ajouter_seg(
                 "blocage",
-                texte=f"{_nombre_fr(n, feminin=True)} promotions sont bloquées",
-                suite=" : vérifie les erreurs dans le Banc d'essai.",
-                station="banc",
-                lies=["banc"],
-                resume_ensuite=f"{n} promotions bloquées dans le Banc d'essai",
+                texte=f"{_nombre_fr(n_ec, feminin=True)} délégations ont échoué",
+                suite=" dans le Marteau : regarde les rapports.",
+                station="marteau",
+                lies=["marteau"],
+                resume_ensuite=f"{n_ec} délégations en échec dans le Marteau",
             )
 
-    # Blocages signalés par hub_mcp.avancement sur les projets
-    for proj in d.avancement.get("projets") or []:
-        nb_bl = blocages_projet(proj)
-        if nb_bl > 0:
-            nom_p = str(proj.get("nom") or "Un projet")
-            prochaine = prochaine_etape_projet(proj)
-            suite_p = (
-                f" : débloque « {prochaine} »."
-                if prochaine
-                else f" : {nb_bl} {_accord(nb_bl, 'blocage')} à lever."
-            )
+    if d.delegations_figees:
+        if len(d.delegations_figees) == 1:
+            dl_f = d.delegations_figees[0]
+            depuis = _formater_depuis(d.maintenant - dl_f["dernier_dt"])
+            titre_f = _tronquer(dl_f["titre"], 22)
+            cible_f = _station_pour_delegation(dl_f)
+            lies_f = ["marteau", cible_f] if cible_f else ["marteau"]
             _ajouter_seg(
                 "blocage",
-                texte=f"{nom_p} est bloqué",
-                suite=suite_p,
-                station="atelier",
-                lies=["atelier"],
-                resume_ensuite=f"{nom_p} a {nb_bl} {_accord(nb_bl, 'blocage')}",
+                texte=f"« {titre_f} » est figée",
+                suite=f" : sans nouvelles depuis {depuis}.",
+                station="marteau",
+                lies=lies_f,
+                resume_ensuite=f"« {titre_f} » figée depuis {depuis}",
             )
-            break
+        else:
+            n_f = len(d.delegations_figees)
+            _ajouter_seg(
+                "blocage",
+                texte=f"{_nombre_fr(n_f, feminin=True)} délégations sont figées",
+                suite=" dans le Marteau : vérifie ou relance.",
+                station="marteau",
+                lies=["marteau"],
+                resume_ensuite=f"{n_f} délégations figées dans le Marteau",
+            )
 
-    # ── 2. DÉCISIONS ─────────────────────────────────────────────────────────
+    # ── 2. DÉCISIONS POUR MASSI (Règle 3 : Banc, Archives, attentes.md ; jamais délégations terminées)
     cartes_a_decider = [c for c in d.cartes if c.etat == "a_decider"]
     cartes_a_classer = [c for c in d.cartes if c.etat in {"obsolete", "deja_champion"}]
+    arch = d.archives
 
     if cartes_a_decider:
         if len(cartes_a_decider) == 1:
             c0 = cartes_a_decider[0]
-            nom_obj = _nom_objet_carte(c0)
+            nom_obj = _tronquer(_nom_objet_carte(c0), 30)
             _ajouter_seg(
                 "decision",
                 texte=f"La promotion de {nom_obj}",
-                suite=f" ({c0.cartouche}) attend ta signature dans le Banc d'essai.",
+                suite=" attend ta signature.",
                 station="banc",
                 lies=["banc"],
-                resume_ensuite=f"la promotion de {nom_obj} attend ta signature",
+                resume_ensuite=f"promotion de {nom_obj} à signer",
             )
         else:
             n = len(cartes_a_decider)
-            noms = ", ".join(dict.fromkeys(_nom_objet_carte(c) for c in cartes_a_decider[:2]))
             _ajouter_seg(
                 "decision",
                 texte=f"{_nombre_fr(n, feminin=True)} promotions",
-                suite=f" ({noms}) attendent ta signature dans le Banc d'essai.",
+                suite=" attendent ta signature.",
                 station="banc",
                 lies=["banc"],
-                resume_ensuite=f"{n} promotions attendent ta signature dans le Banc d'essai",
+                resume_ensuite=f"{n} promotions attendent ta signature",
             )
 
     if arch.get("a_enregistrer") and not arch.get("problemes"):
@@ -1338,47 +2078,69 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
                 _ajouter_seg(
                     "decision",
                     texte="Un ancrage",
-                    suite=" attend d'être enregistré dans les Archives.",
+                    suite=" attend d'être enregistré.",
                     station="archives",
                     lies=["archives"],
-                    resume_ensuite="1 ancrage à enregistrer dans les Archives",
+                    resume_ensuite="1 ancrage à enregistrer",
                 )
             else:
                 _ajouter_seg(
                     "decision",
                     texte=f"{_nombre_fr(nb_ancr_nc, feminin=False)} ancrages",
-                    suite=" attendent d'être enregistrés dans les Archives.",
+                    suite=" attendent d'être enregistrés.",
                     station="archives",
                     lies=["archives"],
-                    resume_ensuite=f"{nb_ancr_nc} ancrages à enregistrer dans les Archives",
+                    resume_ensuite=f"{nb_ancr_nc} ancrages à enregistrer",
                 )
         elif total_enr == 1:
             _ajouter_seg(
                 "decision",
                 texte="Une décision",
-                suite=" attend d'être enregistrée dans les Archives.",
+                suite=" attend d'être enregistrée.",
                 station="archives",
                 lies=["archives"],
-                resume_ensuite="1 décision à enregistrer dans les Archives",
+                resume_ensuite="1 décision à enregistrer",
             )
         else:
             _ajouter_seg(
                 "decision",
                 texte=f"{_nombre_fr(total_enr, feminin=True)} décisions",
-                suite=" attendent d'être enregistrées dans les Archives.",
+                suite=" attendent d'être enregistrées.",
                 station="archives",
                 lies=["archives"],
-                resume_ensuite=f"{total_enr} décisions à enregistrer dans les Archives",
+                resume_ensuite=f"{total_enr} décisions à enregistrer",
             )
     elif arch.get("envoi_en_attente") and not arch.get("problemes"):
         _ajouter_seg(
             "decision",
             texte="Les Archives",
-            suite=" attendent d'être envoyées vers le dépôt distant.",
+            suite=" attendent d'être envoyées.",
             station="archives",
             lies=["archives"],
-            resume_ensuite="l'envoi des Archives est en attente",
+            resume_ensuite="envoi des Archives en attente",
         )
+
+    if d.attentes_massi:
+        if len(d.attentes_massi) == 1:
+            quoi_att = _tronquer(d.attentes_massi[0]["quoi"], 42)
+            _ajouter_seg(
+                "decision",
+                texte=f"« {quoi_att} »",
+                suite=" attend ta décision.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"« {_tronquer(quoi_att, 34)} » t'attend",
+            )
+        else:
+            n_att = len(d.attentes_massi)
+            _ajouter_seg(
+                "decision",
+                texte=f"{_nombre_fr(n_att, feminin=True)} attentes",
+                suite=" demandent ta décision.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"{n_att} attentes pour toi",
+            )
 
     if cartes_a_classer and not cartes_a_decider:
         n_cl = len(cartes_a_classer)
@@ -1386,159 +2148,223 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             c0 = cartes_a_classer[0]
             _ajouter_seg(
                 "decision",
-                texte=f"Une carte {c0.cartouche}",
-                suite=" attend d'être classée dans le Banc d'essai.",
+                texte=f"Une carte {_tronquer(c0.cartouche, 26)}",
+                suite=" attend d'être classée.",
                 station="banc",
                 lies=["banc"],
-                resume_ensuite=f"1 carte {c0.cartouche} à classer dans le Banc d'essai",
+                resume_ensuite=f"1 carte {c0.cartouche} à classer",
             )
         else:
             _ajouter_seg(
                 "decision",
                 texte=f"{_nombre_fr(n_cl, feminin=True)} cartes",
-                suite=" attendent d'être classées dans le Banc d'essai.",
+                suite=" attendent d'être classées.",
                 station="banc",
                 lies=["banc"],
-                resume_ensuite=f"{n_cl} cartes à classer dans le Banc d'essai",
+                resume_ensuite=f"{n_cl} cartes à classer dans le Banc",
             )
 
-    # ── 3. LIVRAISONS (récentes, dernières 2 h) ──────────────────────────────
-    seuil_livraison = d.maintenant - timedelta(hours=2)
-    deleg_livrees = [dl for dl in d.delegations_terminees if dl["dt"] >= seuil_livraison]
-    if deleg_livrees:
-        derniere_dl = deleg_livrees[-1]
-        cible_dl = _station_pour_delegation(derniere_dl)
-        lies_dl = ["marteau", cible_dl] if cible_dl else ["marteau"]
-        _ajouter_seg(
-            "livraison",
-            texte=f"{derniere_dl['agent']} a terminé {derniere_dl['resume']}",
-            suite=" dans le Marteau : prêt à relire.",
-            station="marteau",
-            lies=lies_dl,
-            resume_ensuite=f"{derniere_dl['resume']} livré par {derniere_dl['agent']}",
-        )
+    a_blocage_ou_decision = bool(candidats)
 
-    # ── 4. TRAVAIL EN COURS ──────────────────────────────────────────────────
-    if d.delegations_ouvertes:
-        if len(d.delegations_ouvertes) == 1:
-            dl = d.delegations_ouvertes[0]
+    # ── 3. TRAVAIL EN COURS (priorité basse) ─────────────────────────────────
+    travail_candidats_resume: list[str] = []
+    if d.delegations_en_cours:
+        if len(d.delegations_en_cours) == 1:
+            dl = d.delegations_en_cours[0]
+            depuis = _formater_depuis(d.maintenant - dl["debut_dt"])
+            verbe = _verbe_delegation(dl)
+            titre_tr = _tronquer(dl["titre"], 30)
             cible = _station_pour_delegation(dl)
             lies_tr = ["marteau", cible] if cible else ["marteau"]
-            _ajouter_seg(
-                "travail",
-                texte=f"{dl['agent']} travaille",
-                suite=f" sur {dl['resume']} dans le Marteau.",
-                station="marteau",
-                lies=lies_tr,
-                resume_ensuite=f"{dl['agent']} travaille sur {dl['resume']}",
-            )
+            resume_dl = f"{dl['agent']} {verbe} « {titre_tr} » depuis {depuis}"
+            travail_candidats_resume.append(resume_dl)
+            if a_blocage_ou_decision:
+                _ajouter_seg(
+                    "travail",
+                    texte=f"{dl['agent']} {verbe} « {titre_tr} »",
+                    suite=f" depuis {depuis}.",
+                    station="marteau",
+                    lies=lies_tr,
+                    resume_ensuite=resume_dl,
+                )
         else:
-            n_dl = len(d.delegations_ouvertes)
+            n_dl = len(d.delegations_en_cours)
             lies_tous = ["marteau"] + [
-                c for dl in d.delegations_ouvertes if (c := _station_pour_delegation(dl))
+                c for dl in d.delegations_en_cours if (c := _station_pour_delegation(dl))
             ]
-            _ajouter_seg(
-                "travail",
-                texte=f"{_nombre_fr(n_dl, feminin=True)} délégations",
-                suite=" avancent dans le Marteau.",
-                station="marteau",
-                lies=lies_tous,
-                resume_ensuite=f"{n_dl} délégations avancent dans le Marteau",
-            )
+            resume_dl = f"{n_dl} délégations en cours dans le Marteau"
+            travail_candidats_resume.append(resume_dl)
+            if a_blocage_ou_decision:
+                _ajouter_seg(
+                    "travail",
+                    texte=f"{_nombre_fr(n_dl, feminin=True)} délégations",
+                    suite=" tournent dans le Marteau.",
+                    station="marteau",
+                    lies=lies_tous,
+                    resume_ensuite=resume_dl,
+                )
 
     banc_run = [o for o in en_cours if o.get("type") == "banc"]
     if banc_run:
-        objet = _nom_objet_ordre(banc_run[0])
-        _ajouter_seg(
-            "travail",
-            texte=f"L'expérience {objet}",
-            suite=" tourne dans l'Enclume pour le Banc d'essai.",
-            station="enclume",
-            lies=["banc", "enclume"],
-            resume_ensuite=f"l'expérience {objet} tourne dans l'Enclume",
-        )
+        objet = _tronquer(_nom_objet_ordre(banc_run[0]), 26)
+        travail_candidats_resume.append(f"expérience {objet} dans l'Enclume")
+        if a_blocage_ou_decision:
+            _ajouter_seg(
+                "travail",
+                texte=f"L'expérience {objet}",
+                suite=" tourne dans l'Enclume.",
+                station="enclume",
+                lies=["banc", "enclume"],
+                resume_ensuite=f"expérience {objet} dans l'Enclume",
+            )
 
     veille_run = [o for o in en_cours if o.get("type") == "veille"]
     if veille_run:
-        _ajouter_seg(
-            "travail",
-            texte="La veille",
-            suite=" collecte les nouveautés dans la Longue-vue.",
-            station="longue-vue",
-            lies=["longue-vue"],
-            resume_ensuite="la veille tourne dans la Longue-vue",
-        )
+        travail_candidats_resume.append("collecte de la veille en cours")
+        if a_blocage_ou_decision:
+            _ajouter_seg(
+                "travail",
+                texte="La veille",
+                suite=" collecte dans la Longue-vue.",
+                station="longue-vue",
+                lies=["longue-vue"],
+                resume_ensuite="collecte de la veille en cours",
+            )
 
     ancrer_run = [o for o in en_cours if o.get("type") == "ancrer"]
     if ancrer_run:
-        _ajouter_seg(
-            "travail",
-            texte="L'ancrage du registre",
-            suite=" tourne dans les Archives.",
-            station="archives",
-            lies=["archives"],
-            resume_ensuite="un ancrage est en cours dans les Archives",
-        )
+        travail_candidats_resume.append("ancrage du registre en cours")
+        if a_blocage_ou_decision:
+            _ajouter_seg(
+                "travail",
+                texte="L'ancrage du registre",
+                suite=" tourne dans les Archives.",
+                station="archives",
+                lies=["archives"],
+                resume_ensuite="ancrage du registre en cours",
+            )
 
     # Tri par priorité stricte puis ordre d'ajout
     candidats.sort(key=lambda item: (item[0], item[1]))
 
     nb_trouvailles, _articles = _normaliser_veille(d.avancement.get("veille"))
     veille_deja_citee = False
+    debordement_ensuite: list[str] = []
 
-    if not candidats:
-        # Jour calme : une phrase sobre (« Rien ne t'attend. … »)
-        if nb_trouvailles and nb_trouvailles > 0:
-            veille_deja_citee = True
-            trouv_txt = (
-                "Une trouvaille du jour est prête"
-                if nb_trouvailles == 1
-                else f"{_nombre_fr(nb_trouvailles, feminin=True)} trouvailles du jour sont prêtes"
+    if not a_blocage_ou_decision:
+        # Jour calme : « Rien ne t'attend. … » (Règle 5)
+        if d.delegations_en_cours:
+            n_dl = len(d.delegations_en_cours)
+            t_calme, s_calme = _segment_borne(
+                "Rien ne t'attend.",
+                f" La Forge tourne : {n_dl} {_accord(n_dl, 'délégation')} en cours.",
+            )
+            lies_calme = ["marteau"] + [
+                c for dl in d.delegations_en_cours if (c := _station_pour_delegation(dl))
+            ]
+            segments = [
+                {
+                    "texte": t_calme,
+                    "suite": s_calme,
+                    "station": "marteau",
+                    "type": "information",
+                    "lies": list(dict.fromkeys(lies_calme)),
+                }
+            ]
+            debordement_ensuite.extend(travail_candidats_resume[:1])
+        elif en_cours:
+            n_o = len(en_cours)
+            o0 = en_cours[0]
+            st0 = (
+                "enclume"
+                if o0.get("type") == "banc"
+                else ("longue-vue" if o0.get("type") == "veille" else "archives")
+            )
+            t_calme, s_calme = _segment_borne(
+                "Rien ne t'attend.",
+                f" La Forge tourne : {n_o} {_accord(n_o, 'ordre')} en cours.",
             )
             segments = [
                 {
-                    "texte": "Rien ne t'attend.",
-                    "suite": f" {trouv_txt} dans la Longue-vue.",
+                    "texte": t_calme,
+                    "suite": s_calme,
+                    "station": st0,
+                    "type": "information",
+                    "lies": [st0],
+                }
+            ]
+            debordement_ensuite.extend(travail_candidats_resume[:1])
+        elif nb_trouvailles and nb_trouvailles > 0:
+            veille_deja_citee = True
+            trouv_txt = (
+                "Une trouvaille prête"
+                if nb_trouvailles == 1
+                else f"{_nombre_fr(nb_trouvailles, feminin=True)} trouvailles prêtes"
+            )
+            t_calme, s_calme = _segment_borne(
+                "Rien ne t'attend.",
+                f" {trouv_txt} dans la Longue-vue.",
+            )
+            segments = [
+                {
+                    "texte": t_calme,
+                    "suite": s_calme,
                     "station": "longue-vue",
                     "type": "information",
                     "lies": ["longue-vue"],
                 }
             ]
         else:
+            t_calme, s_calme = _segment_borne(
+                "Rien ne t'attend.",
+                " La Forge est au calme, les Archives sont à jour.",
+            )
             segments = [
                 {
-                    "texte": "Rien ne t'attend.",
-                    "suite": " Les stations sont au calme, les Archives sont à jour.",
+                    "texte": t_calme,
+                    "suite": s_calme,
                     "station": "archives",
                     "type": "information",
                     "lies": ["archives"],
                 }
             ]
-        debordement: list[dict[str, Any]] = []
     else:
-        retenus = candidats[:_SEGMENTS_MAX]
-        debordement = [item[2] for item in candidats[_SEGMENTS_MAX:]]
-        segments = [
-            {k: v for k, v in item[2].items() if not k.startswith("_")}
-            for item in retenus
-        ]
+        # Sélection des segments en garantissant <= 3 segments ET phrase entière <= 3 lignes à 1440 px
+        segments = []
+        longueur_totale = 0
+        for _prio, _rang, seg_brut in candidats:
+            seg_len = len(seg_brut["texte"]) + len(seg_brut["suite"])
+            espace = 1 if segments else 0
+            if len(segments) < _SEGMENTS_MAX and (
+                not segments or (longueur_totale + espace + seg_len) <= _PHRASE_MAX
+            ):
+                segments.append({k: v for k, v in seg_brut.items() if not k.startswith("_")})
+                longueur_totale += espace + seg_len
+            else:
+                debordement_ensuite.append(str(seg_brut["_ensuite"]))
 
-    # Construction de la phrase « Ensuite : … »
+    # Construction de la phrase « Ensuite : … » (Règle 1 : strictement <= 2 éléments)
     morceaux_ensuite: list[str] = []
-    for item in debordement[:2]:
-        morceaux_ensuite.append(str(item["_ensuite"]))
+    for item_e in debordement_ensuite:
+        if len(morceaux_ensuite) >= _ENSUITE_MAX:
+            break
+        propre_e = _tronquer(item_e, 58)
+        if propre_e and propre_e not in morceaux_ensuite:
+            morceaux_ensuite.append(propre_e)
 
-    nb_idees_nouv = sum(1 for i in d.idees if i.get("etat") == "nouvelle")
-    if nb_idees_nouv == 1:
-        morceaux_ensuite.append("1 idée à transformer en commande")
-    elif nb_idees_nouv > 1:
-        morceaux_ensuite.append(f"{nb_idees_nouv} idées à transformer en commandes")
+    if len(morceaux_ensuite) < _ENSUITE_MAX:
+        nb_idees_nouv = sum(1 for i in d.idees if i.get("etat") == "nouvelle")
+        if nb_idees_nouv == 1:
+            morceaux_ensuite.append("1 idée à transformer en commande")
+        elif nb_idees_nouv > 1:
+            morceaux_ensuite.append(f"{nb_idees_nouv} idées à transformer en commandes")
 
-    if nb_trouvailles and nb_trouvailles > 0 and not veille_deja_citee:
+    if len(morceaux_ensuite) < _ENSUITE_MAX and nb_trouvailles and nb_trouvailles > 0 and not veille_deja_citee:
         morceaux_ensuite.append(
             f"{nb_trouvailles} {_accord(nb_trouvailles, 'trouvaille')} dans la Longue-vue"
         )
 
+    morceaux_ensuite = morceaux_ensuite[:_ENSUITE_MAX]
     if morceaux_ensuite:
         ensuite = "Ensuite : " + ", ".join(morceaux_ensuite) + "."
     else:
@@ -1550,11 +2376,31 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
     }
 
 
+def _formater_cran_delegation(dl: dict[str, Any]) -> str:
+    """Formate le libellé d'un cran de délégation du rail (<= 34 car., titres réels)."""
+    agent = dl["agent"]
+    titre = dl["titre"]
+    mode = str(dl.get("mode") or "").strip().casefold()
+    base = f"{agent} : {titre}"
+    if dl.get("ok") is False:
+        suffixe = " (échec)"
+    elif mode == "relecture" or titre.casefold().startswith("relecture"):
+        suffixe = " rendue"
+    else:
+        suffixe = " livré"
+    if len(base) + len(suffixe) <= _RAIL_QUOI_MAX:
+        return base + suffixe
+    if dl.get("ok") is False:
+        budget = _RAIL_QUOI_MAX - len(suffixe)
+        return _tronquer(base, budget) + suffixe
+    return _tronquer(base, _RAIL_QUOI_MAX)
+
+
 def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
-    """Événements des dernières 24 h + « maintenant » + engagements futurs (≤ 10 éléments)."""
+    """Événements des dernières 24 h + « maintenant » + engagements futurs (≤ 10 crans, ≤ 4 délégations)."""
     fenetre_debut = d.maintenant - timedelta(hours=24)
     fenetre_fin = d.maintenant + timedelta(minutes=5)
-    evenements_passes: list[dict[str, Any]] = []
+    evenements_hors_deleg: list[dict[str, Any]] = []
 
     # 1. Entrées du registre des Archives des dernières 24 h
     timestamps_ancrages: list[datetime] = []
@@ -1563,11 +2409,11 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
         if dt is None or dt < fenetre_debut or dt > fenetre_fin:
             continue
         type_e = str(ent.get("type") or "")
-        objet = nettoyer_markdown(ent.get("objet") or "")
+        objet = _nettoyer_sans_chemin(ent.get("objet") or "")
         eid = str(ent.get("id") or "")
         if type_e == "ancrage":
             timestamps_ancrages.append(dt)
-            evenements_passes.append(
+            evenements_hors_deleg.append(
                 {
                     "quand": _formater_quand_rail(dt, d.maintenant),
                     "quoi": "Registre ancré",
@@ -1580,11 +2426,11 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
             donnees = ent.get("donnees") if isinstance(ent.get("donnees"), dict) else {}
             ds = donnees.get("decision_signee") if isinstance(donnees.get("decision_signee"), dict) else {}
             cartouche = str(ds.get("cartouche") or "").strip()
-            quoi = f"Champion {cartouche} promu" if cartouche else (objet or "Champion promu")
-            evenements_passes.append(
+            quoi = f"Promotion {cartouche}" if cartouche else (objet or "Promotion enregistrée")
+            evenements_hors_deleg.append(
                 {
                     "quand": _formater_quand_rail(dt, d.maintenant),
-                    "quoi": quoi,
+                    "quoi": _tronquer(quoi, _RAIL_QUOI_MAX),
                     "classe": "passe",
                     "station": "banc",
                     "ts": dt.isoformat(timespec="seconds"),
@@ -1598,20 +2444,20 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
                 quoi = f"Échec promotion {cartouche}" if cartouche else "Échec de promotion"
             else:
                 quoi = f"Carte {cartouche} classée" if cartouche else (objet or "Décision au registre")
-            evenements_passes.append(
+            evenements_hors_deleg.append(
                 {
                     "quand": _formater_quand_rail(dt, d.maintenant),
-                    "quoi": quoi,
+                    "quoi": _tronquer(quoi, _RAIL_QUOI_MAX),
                     "classe": "erreur" if est_echec else "passe",
                     "station": "banc" if est_echec else "archives",
                     "ts": dt.isoformat(timespec="seconds"),
                 }
             )
         else:
-            evenements_passes.append(
+            evenements_hors_deleg.append(
                 {
                     "quand": _formater_quand_rail(dt, d.maintenant),
-                    "quoi": objet[:48] or f"Registre : {type_e}",
+                    "quoi": _tronquer(objet or f"Registre : {type_e}", _RAIL_QUOI_MAX),
                     "classe": "passe",
                     "station": "archives",
                     "ts": dt.isoformat(timespec="seconds"),
@@ -1638,9 +2484,9 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
             if est_err:
                 quoi = f"Enclume : échec {cart}"
             elif o.get("verdict"):
-                quoi = f"Expérience {cart} : {o['verdict']}"
+                quoi = f"Ordre Banc : {nettoyer_markdown(o['verdict'])}"
             else:
-                quoi = f"Expérience {cart}"
+                quoi = f"Ordre Banc : {cart}"
             station = "enclume"
         elif type_o == "veille":
             quoi = "Veille en échec" if est_err else "Veille collectée"
@@ -1652,34 +2498,40 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
             quoi = f"Ordre {type_o}"
             station = "enclume"
 
-        evenements_passes.append(
+        evenements_hors_deleg.append(
             {
                 "quand": _formater_quand_rail(dt, d.maintenant),
-                "quoi": quoi,
+                "quoi": _tronquer(quoi, _RAIL_QUOI_MAX),
                 "classe": "erreur" if est_err else "passe",
                 "station": station,
                 "ts": dt.isoformat(timespec="seconds"),
             }
         )
 
-    # 3. Délégations terminées des dernières 24 h
-    for dl in d.delegations_terminees:
+    # 3. Délégations terminées ou échouées des dernières 24 h (au plus 4, les plus récentes)
+    toutes_deleg_rail = sorted(
+        [*d.delegations_terminees, *d.delegations_echouees],
+        key=lambda dl: dl["dt"],
+    )
+    deleg_crans: list[dict[str, Any]] = []
+    for dl in toutes_deleg_rail:
         dt = dl["dt"]
-        resume_court = dl["resume"]
-        if len(resume_court) > 40:
-            resume_court = resume_court[:39].rstrip() + "…"
-        evenements_passes.append(
+        deleg_crans.append(
             {
                 "quand": _formater_quand_rail(dt, d.maintenant),
-                "quoi": f"{dl['agent']} : {resume_court}",
-                "classe": "passe",
+                "quoi": _formater_cran_delegation(dl),
+                "classe": "erreur" if dl.get("ok") is False else "passe",
                 "station": "marteau",
                 "ts": dt.isoformat(timespec="seconds"),
             }
         )
+    deleg_crans = deleg_crans[-_RAIL_DELEGATIONS_MAX:]
 
     # Tri chronologique croissant + dédoublonnage doux (quand, quoi)
-    evenements_passes.sort(key=lambda ev: ev["ts"])
+    evenements_passes = sorted(
+        [*evenements_hors_deleg, *deleg_crans],
+        key=lambda ev: ev["ts"],
+    )
     dedoublonnes: list[dict[str, Any]] = []
     vus: set[tuple[str, str]] = set()
     for ev in evenements_passes:
@@ -1691,13 +2543,13 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
 
     # 4. Marqueur « maintenant » (toujours présent)
     en_cours, _err, _term = _classer_ordres_recents(d.ordres, d.maintenant)
-    if d.delegations_ouvertes:
-        dl0 = d.delegations_ouvertes[0]
-        quoi_now = dl0["resume"][:42]
+    if d.delegations_en_cours:
+        dl0 = d.delegations_en_cours[0]
+        quoi_now = _tronquer(f"{dl0['agent']} : {dl0['titre']}", _RAIL_QUOI_MAX)
         station_now: str | None = "marteau"
     elif en_cours:
         o0 = en_cours[0]
-        quoi_now = f"En cours : {_nom_objet_ordre(o0)}"[:42]
+        quoi_now = _tronquer(f"En cours : {_libelle_ordre_humain(o0)}", _RAIL_QUOI_MAX)
         station_now = (
             "enclume"
             if o0.get("type") == "banc"
@@ -1709,7 +2561,7 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
 
     point_maintenant = {
         "quand": d.maintenant.strftime("%H:%M"),
-        "quoi": quoi_now,
+        "quoi": _tronquer(quoi_now, _RAIL_QUOI_MAX),
         "classe": "maintenant",
         "station": station_now,
         "ts": d.maintenant.isoformat(timespec="seconds"),
