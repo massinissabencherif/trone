@@ -119,3 +119,69 @@ def test_adresse_autre_que_127_0_0_1_refusee(
     with pytest.raises(ErreurTrone) as exc_direct:
         Config(adresse=mauvaise_adresse)
     assert exc_direct.value.code == "CONFIG_INVALIDE"
+
+
+def test_depots_connus_defaut_depots_git_forge_a_cote_du_hub_sans_hub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.conftest import init_depot_git
+    from trone.noyau.config import DEPOTS_FORGE_DEFAUT
+
+    assert set(DEPOTS_FORGE_DEFAUT) == {
+        "banc",
+        "calculateur",
+        "enclume",
+        "archives",
+        "livre",
+        "trone",
+        "veille-ia",
+        "labo-moniteur",
+        "hub-mcp",
+    }
+    assert "hub" not in DEPOTS_FORGE_DEFAUT
+
+    bureau = tmp_path / "Bureau"
+    # hub est un dépôt git, mais ne doit PAS être proposé comme dépôt connu par défaut
+    hub, _ = init_depot_git(bureau / "hub")
+    # Quelques dépôts de code de la Forge (dépôts git valides)
+    attendus = ("banc", "calculateur", "enclume", "archives", "trone", "veille-ia", "hub-mcp")
+    for nom in attendus:
+        init_depot_git(bureau / nom)
+    # Dossier de la liste SANS .git -> ignoré
+    (bureau / "livre").mkdir(parents=True)
+    # Dépôt git hors liste Forge -> ignoré par défaut
+    init_depot_git(bureau / "autre-depot")
+
+    cfg_file = tmp_path / "trone.toml"
+    cfg_file.write_text(f'[chemins]\nhub = "{hub}"\n', encoding="utf-8")
+    monkeypatch.setenv("TRONE_CONFIG", str(cfg_file))
+
+    cfg = charger_config()
+    assert set(cfg.depots_connus.keys()) == set(attendus)
+    assert "hub" not in cfg.depots_connus
+    assert "livre" not in cfg.depots_connus
+    assert "autre-depot" not in cfg.depots_connus
+    for nom in attendus:
+        assert cfg.depots_connus[nom] == bureau / nom
+
+
+def test_depots_connus_config_trone_remplace_defaut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.conftest import init_depot_git
+
+    bureau = tmp_path / "Bureau"
+    hub, _ = init_depot_git(bureau / "hub")
+    init_depot_git(bureau / "banc")
+    perso, _ = init_depot_git(bureau / "mon-depot")
+
+    cfg_file = tmp_path / "trone-override.toml"
+    cfg_file.write_text(
+        f'[chemins]\nhub = "{hub}"\n\n[depots_connus]\nmon-depot = "{perso}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TRONE_CONFIG", str(cfg_file))
+
+    cfg = charger_config()
+    assert cfg.depots_connus == {"mon-depot": perso}
+

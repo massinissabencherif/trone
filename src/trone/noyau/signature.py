@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from ._outils import TimeoutGroupeExpire, executer_avec_groupe
 from .config import Config
 from .erreurs import ErreurTrone
 
@@ -102,14 +103,13 @@ class SignataireForge:
                 str(chemin_pub),
             ]
             try:
-                res = subprocess.run(
+                res = executer_avec_groupe(
                     cmd,
-                    input=donnees,
-                    capture_output=True,
+                    input_data=donnees,
                     timeout=self.delai,
-                    check=False,
+                    text=False,
                 )
-            except subprocess.TimeoutExpired as exc:
+            except TimeoutGroupeExpire as exc:
                 raise ErreurTrone(
                     "SIGNATURE_REFUSEE",
                     f"Délai de signature dépassé ({self.delai} s).",
@@ -168,14 +168,13 @@ class SignataireCleFichier:
             str(self.cle_privee),
         ]
         try:
-            res = subprocess.run(
+            res = executer_avec_groupe(
                 cmd,
-                input=donnees,
-                capture_output=True,
+                input_data=donnees,
                 timeout=self.delai,
-                check=False,
+                text=False,
             )
-        except (subprocess.TimeoutExpired, OSError) as exc:
+        except (TimeoutGroupeExpire, OSError) as exc:
             raise ErreurTrone("SIGNATURE_REFUSEE", f"Échec de signature locale : {exc}") from exc
         if res.returncode != 0:
             stderr = res.stderr.decode("utf-8", errors="replace").strip()

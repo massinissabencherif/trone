@@ -704,3 +704,72 @@ def test_promouvoir_refuse_archives_sans_git_sans_head_ou_registre_non_suivi(
     assert exc3.value.code == "REGISTRE_INVALIDE"
 
     assert espion.appels == 0
+
+
+def test_classer_deja_champions_classe_toutes_les_cartes_deja_champion(
+    env_trone: dict[str, Any],
+) -> None:
+    from trone import noyau
+
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2, v3 = env_trone["sha_v1"], env_trone["sha_v2"], env_trone["sha_v3"]
+
+    _ecrire_champion(cfg, "tests-python", depot, v2, experience="exp-deja-1")
+
+    creer_experience(
+        env_trone["labo"],
+        "exp-deja-1",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+        termine_le="2026-12-18T01:00:00+01:00",
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-deja-2",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+        termine_le="2026-12-18T01:15:00+01:00",
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-a-decider",
+        champion_depot=depot,
+        champion_sha=v2,
+        challenger_depot=depot,
+        challenger_sha=v3,
+        termine_le="2026-12-18T02:00:00+01:00",
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-obsolete",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v3,
+        termine_le="2026-12-18T01:30:00+01:00",
+    )
+
+    nb = noyau.classer_deja_champions(cfg)
+    assert nb == 2
+
+    # Une entrée refus (motif "déjà champion") par carte classée
+    reg = Registre(cfg.registre_chemin)
+    par_id = {e["id"]: e for e in reg.entrees()}
+    for ident in ("exp-deja-1", "exp-deja-2"):
+        entree = par_id[f"forge:decision:refus-{ident}"]
+        assert entree["type"] == "decision"
+        assert entree["donnees"]["decision"] == "refuser"
+        assert entree["donnees"]["motif"] == "déjà champion"
+
+    # Les cartes à décider et obsolètes restent dans la file
+    restantes = {c.id for c in file_approbation(cfg)}
+    assert restantes == {"exp-a-decider", "exp-obsolete"}
+
+    # Second appel : plus rien à classer -> 0
+    assert noyau.classer_deja_champions(cfg) == 0
+

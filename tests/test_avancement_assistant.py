@@ -227,3 +227,50 @@ def donnees_tableau(cfg, maintenant=None):
         "Surveiller les sources",
         "Tester la rotation de clé",
     ]
+
+
+def test_avancement_retire_marques_markdown_sans_casser_underscores_simples(
+    env_trone: dict[str, Any],
+) -> None:
+    from trone.noyau.avancement import nettoyer_markdown, prochaine_etape_projet
+
+    assert nettoyer_markdown("**Étape 5 bis** — `trone start` __ok__ hub_mcp") == (
+        "Étape 5 bis — trone start ok hub_mcp"
+    )
+    assert prochaine_etape_projet({"prochaine_etape": "**Étape 6** — `Atelier` __v1__"}) == (
+        "Étape 6 — Atelier v1"
+    )
+
+    cfg = env_trone["cfg"]
+    _installer_faux_hub_mcp(
+        cfg.hub_mcp,
+        code_tableau="""
+def donnees_tableau(cfg, maintenant=None):
+    return {
+        "mis_a_jour": "2026-12-18T16:00:00+01:00",
+        "attentes": [{"quoi": "**Relire** `README.md`", "pourquoi": "__Urgent__ pour hub_mcp"}],
+        "livre": {"jour_eur": "0,00 €", "mois_eur": "0,00 €", "plafond_eur": "10,00 €", "pourcentage": 0, "refus_mois": 0, "coupe": False},
+        "projets": [
+            {
+                "nom": "Forge",
+                "etapes_faites": 7,
+                "etapes_total": 13,
+                "prochaine_etape": "**Étape 6** — Lancer `atelier` (__prioritaire__)",
+                "blocages": 0,
+            },
+        ],
+        "veille": {
+            "trouvailles_jour": 1,
+            "items": [{"titre": "**Actu** `IA` __2026__", "source": "`flux_rss`"}],
+        },
+        "delegations": [],
+    }
+""",
+    )
+    res = avancement(cfg)
+    assert res["projets"][0]["prochaine_etape"] == "Étape 6 — Lancer atelier (prioritaire)"
+    assert res["attentes"][0]["quoi"] == "Relire README.md"
+    assert res["attentes"][0]["pourquoi"] == "Urgent pour hub_mcp"
+    assert res["veille"]["items"][0]["titre"] == "Actu IA 2026"
+    assert res["veille"]["items"][0]["source"] == "flux_rss"
+

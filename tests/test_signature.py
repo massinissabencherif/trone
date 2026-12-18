@@ -114,3 +114,56 @@ def test_signataire_forge_refus_ou_timeout_leve_signature_refusee(
     with pytest.raises(ErreurTrone) as exc2:
         signataire_lent.signer(b"payload")
     assert exc2.value.code == "SIGNATURE_REFUSEE"
+
+
+def test_signataire_forge_timeout_tue_tout_le_groupe_sans_orphelin(
+    tmp_path: Path, cle_ed25519: tuple[Path, str, str]
+) -> None:
+    import os
+    import sys
+
+    _, cle_publique, _ = cle_ed25519
+    pids_file = tmp_path / "forge-signer-pids.txt"
+    faux_signer = tmp_path / "faux-signer-groupe.py"
+    faux_signer.write_text(
+        f"""#!{sys.executable}
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+enfant = subprocess.Popen(
+    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+)
+Path({str(pids_file)!r}).write_text(f"{{os.getpid()}}\\n{{enfant.pid}}\\n", encoding="utf-8")
+time.sleep(60)
+""",
+        encoding="utf-8",
+    )
+    faux_signer.chmod(0o755)
+
+    signataire = SignataireForge(programme=faux_signer, cle_publique=cle_publique, delai=1)
+    try:
+        with pytest.raises(ErreurTrone) as exc:
+            signataire.signer(b"payload")
+        assert exc.value.code == "SIGNATURE_REFUSEE"
+
+        assert pids_file.is_file()
+        pids = [int(ligne) for ligne in pids_file.read_text(encoding="utf-8").splitlines() if ligne.strip()]
+        assert len(pids) == 2
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+    finally:
+        if pids_file.is_file():
+            import signal
+
+            for ligne in pids_file.read_text(encoding="utf-8").splitlines():
+                if ligne.strip().isdigit():
+                    try:
+                        os.kill(int(ligne.strip()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+

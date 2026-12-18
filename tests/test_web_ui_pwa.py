@@ -411,3 +411,286 @@ def donnees_tableau(cfg, maintenant=None):
 
         assert blocages_par_projet == {"Forge": 2, "veille-ia": 0, "archives": 1}
         assert sum(blocages_par_projet.values()) == 3
+
+
+def test_enregistrer_touch_id_bandeau_et_erreur_expire(
+    env_trone: dict[str, Any], monkeypatch: Any
+) -> None:
+    from trone.noyau.erreurs import ErreurTrone
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+    app = creer_app(cfg)
+
+    with TestClient(app, base_url=cfg.url_base) as client:
+        page = client.get("/", headers={"Host": host})
+        assert page.status_code == 200
+        html = page.text
+        csrf = _extraire_csrf(html)
+        hdrs_nav = _headers_nav(cfg, csrf)
+
+        # Le formulaire [Enregistrer · Touch ID] porte bien data-touch-id="true"
+        bloc_archives = html.split('id="archives-contenu"', 1)[1].split("</section>", 1)[0]
+        assert 'data-touch-id="true"' in bloc_archives
+        assert 'hx-post="/actions/archives/enregistrer"' in bloc_archives
+        assert "Enregistrer · Touch ID" in bloc_archives
+        assert 'id="bandeau-touch-id"' in html
+        assert "Pose ton doigt sur Touch ID" in html
+
+        # CSS bandeau fixe (toujours visible même en bas de page) et pause polling pendant Touch ID
+        css = client.get("/static/style.css", headers={"Host": host}).text
+        bloc_overlay = css.split(".touch-id-overlay", 1)[1].split("}", 1)[0]
+        assert "position: fixed" in bloc_overlay
+
+        js = client.get("/static/app.js", headers={"Host": host}).text
+        assert "htmx:sendAbort" in js or "requetesTouchIdEnCours" in js
+
+        # Simulation d'expiration Touch ID sur enregistrer
+        def _faux_enregistrer(_cfg: Any) -> Any:
+            raise ErreurTrone(
+                "TOUCH_ID_EXPIRE",
+                "Touch ID non confirmé à temps : rien n'a été enregistré.",
+            )
+
+        monkeypatch.setattr(noyau, "enregistrer", _faux_enregistrer)
+
+        r_html = client.post("/actions/archives/enregistrer", headers=hdrs_nav)
+        assert r_html.status_code == 200
+        assert "TOUCH_ID_EXPIRE" in r_html.text
+        assert "Touch ID non confirmé à temps : rien n&#39;a été enregistré." in r_html.text
+
+        r_api = client.post("/api/archives/enregistrer", headers=hdrs_nav)
+        assert r_api.status_code == 408
+        assert r_api.json()["code"] == "TOUCH_ID_EXPIRE"
+
+
+def test_zone_ordres_rafraichie_apres_decision_promouvoir_refuser_classer(
+    env_trone: dict[str, Any],
+) -> None:
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+    depot = env_trone["depot_cible"]
+    v1, v2, v3 = env_trone["sha_v1"], env_trone["sha_v2"], env_trone["sha_v3"]
+
+    creer_experience(
+        env_trone["labo"],
+        "exp-dec-prom",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+        termine_le="2026-12-18T02:00:00+01:00",
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-dec-ref",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v3,
+        termine_le="2026-12-18T01:00:00+01:00",
+    )
+
+    signataire = SignataireCleFichier(env_trone["cle_privee"])
+    app = creer_app(cfg, signataire=signataire)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        page = client.get("/", headers={"Host": host})
+        assert page.status_code == 200
+        html = page.text
+        csrf = _extraire_csrf(html)
+        hdrs_nav = _headers_nav(cfg, csrf)
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+
+        # La zone ③ écoute trone-decision from:body pour recharger son contenu
+        assert 'hx-trigger="trone-decision from:body"' in html
+        assert 'hx-get="/fragments/zone-ordres"' in html
+
+        # Avant promotion : aucun champion pré-rempli
+        champ_match = re.search(r'id="ordre-banc-champion"[^>]*value="([^"]*)"', html)
+        assert champ_match is not None and champ_match.group(1) == ""
+
+        # Promouvoir déclenche trone-decision (et trone-maj-archives)
+        r_prom = client.post(
+            "/actions/approbations/exp-dec-prom/promouvoir",
+            data={"champion_attendu": v1},
+            headers=hdrs_nav,
+        )
+        assert r_prom.status_code == 200
+        hx_trig = r_prom.headers.get("hx-trigger", "")
+        assert "trone-decision" in hx_trig
+        assert "trone-maj-archives" in hx_trig
+
+        # Le fragment zone-ordres rechargé reflète le nouveau champion pré-rempli
+        r_zone = client.get("/fragments/zone-ordres", headers=hdrs_frag)
+        assert r_zone.status_code == 200
+        assert f'value="{depot}@{v2}"' in r_zone.text
+        assert f'data-champion="{depot}@{v2}"' in r_zone.text
+
+        # Refuser déclenche également trone-decision
+        r_ref = client.post(
+            "/actions/approbations/exp-dec-ref/refuser",
+            data={"motif": "remplacée"},
+            headers=hdrs_nav,
+        )
+        assert r_ref.status_code == 200
+        assert "trone-decision" in r_ref.headers.get("hx-trigger", "")
+
+
+def test_formulaire_banc_challenger_par_defaut_ou_choisir_obligatoire(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    from tests.conftest import init_depot_git
+    from trone.web.app import creer_app
+
+    autre_depot, _ = init_depot_git(tmp_path / "aaa-premier")
+    inconnu_depot, sha_inconnu = init_depot_git(tmp_path / "zzz-inconnu")
+    cfg = replace(
+        env_trone["cfg"],
+        depots_connus={"aaa-premier": autre_depot, "veille-ia": env_trone["depot_cible"]},
+    )
+    host = f"{cfg.adresse}:{cfg.port}"
+    app = creer_app(cfg)
+
+    with TestClient(app, base_url=cfg.url_base) as client:
+        # 1. Sans champion : option vide "— choisir —" sélectionnée (jamais aaa-premier)
+        html0 = client.get("/", headers={"Host": host}).text
+        select0 = html0.split('id="ordre-banc-challenger"', 1)[1].split("</select>", 1)[0]
+        assert "— choisir —" in select0
+        assert re.search(r'<option\s+value=""\s+selected>', select0) is not None
+        assert 'value="aaa-premier" selected' not in select0
+
+        # 2. Avec champion sur veille-ia : veille-ia sélectionné par défaut
+        cfg.champions_dossier.mkdir(parents=True, exist_ok=True)
+        (cfg.champions_dossier / "tests-python.toml").write_text(
+            f'variante = "{env_trone["depot_cible"]}@{env_trone["sha_v2"]}"\ndefini_le = "2026-12-18T00:00:00+01:00"\n',
+            encoding="utf-8",
+        )
+        html1 = client.get("/", headers={"Host": host}).text
+        select1 = html1.split('id="ordre-banc-challenger"', 1)[1].split("</select>", 1)[0]
+        assert re.search(r'<option\s+value="veille-ia"\s+selected>', select1) is not None
+        assert 'value="aaa-premier" selected' not in select1
+        assert 'data-challenger-defaut="veille-ia"' in html1
+
+        # 3. Avec champion hors dépôts connus : "— choisir —" sélectionné
+        (cfg.champions_dossier / "tests-python.toml").write_text(
+            f'variante = "{inconnu_depot}@{sha_inconnu}"\ndefini_le = "2026-12-18T00:00:00+01:00"\n',
+            encoding="utf-8",
+        )
+        html2 = client.get("/", headers={"Host": host}).text
+        select2 = html2.split('id="ordre-banc-challenger"', 1)[1].split("</select>", 1)[0]
+        assert re.search(r'<option\s+value=""\s+selected>', select2) is not None
+
+
+def test_cartes_deja_champion_message_explicatif_et_tout_classer(
+    env_trone: dict[str, Any],
+) -> None:
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+    depot = env_trone["depot_cible"]
+    v1, v2, v3 = env_trone["sha_v1"], env_trone["sha_v2"], env_trone["sha_v3"]
+
+    cfg.champions_dossier.mkdir(parents=True, exist_ok=True)
+    (cfg.champions_dossier / "tests-python.toml").write_text(
+        f'variante = "{depot}@{v2}"\ndefini_le = "2026-12-18T00:00:00+01:00"\n',
+        encoding="utf-8",
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-ui-deja-1",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+        termine_le="2026-12-18T01:00:00+01:00",
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-ui-deja-2",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+        termine_le="2026-12-18T01:10:00+01:00",
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-ui-a-decider",
+        champion_depot=depot,
+        champion_sha=v2,
+        challenger_depot=depot,
+        challenger_sha=v3,
+        termine_le="2026-12-18T02:00:00+01:00",
+    )
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        page = client.get("/", headers={"Host": host})
+        assert page.status_code == 200
+        html = page.text
+        csrf = _extraire_csrf(html)
+        hdrs_nav = _headers_nav(cfg, csrf)
+
+        assert "Rien à décider : ce challenger est déjà le champion." in html
+        assert "Tout classer" in html
+        assert 'hx-post="/actions/approbations/classer-deja-champions"' in html
+
+        r_tout = client.post("/actions/approbations/classer-deja-champions", headers=hdrs_nav)
+        assert r_tout.status_code == 200
+        assert "trone-decision" in r_tout.headers.get("hx-trigger", "")
+        assert "trone-maj-archives" in r_tout.headers.get("hx-trigger", "")
+        assert 'data-carte-id="exp-ui-deja-1"' not in r_tout.text
+        assert 'data-carte-id="exp-ui-deja-2"' not in r_tout.text
+        assert 'data-carte-id="exp-ui-a-decider"' in r_tout.text
+        assert "Tout classer" not in r_tout.text
+
+
+def test_avancement_web_retire_markdown_et_echappe_html(env_trone: dict[str, Any]) -> None:
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+
+    pkg = cfg.hub_mcp / "src" / "hub_mcp"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "tableau.py").write_text(
+        '''
+def donnees_tableau(cfg, maintenant=None):
+    return {
+        "mis_a_jour": "2026-12-18T16:10:00+01:00",
+        "attentes": [{"quoi": "**Action** `<script>alert(1)</script>`", "pourquoi": "__Test__"}],
+        "livre": {"jour_eur": "0,00 €", "mois_eur": "0,00 €", "plafond_eur": "10,00 €", "pourcentage": 0, "refus_mois": 0, "coupe": False},
+        "projets": [
+            {
+                "nom": "Forge",
+                "etapes_faites": 7,
+                "etapes_total": 13,
+                "prochaine_etape": "**Étape 6** — `Atelier` __v1__ <script>alert(2)</script>",
+                "blocages": 0,
+            }
+        ],
+        "veille": {"trouvailles_jour": 1, "items": [{"titre": "**Titre** `code`", "source": "__src__"}]},
+        "delegations": [],
+    }
+''',
+        encoding="utf-8",
+    )
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        html = client.get("/", headers={"Host": host}).text
+        zone_av = html.split('id="avancement-contenu"', 1)[1].split("</section>", 1)[0]
+        assert "**" not in zone_av
+        assert "__" not in zone_av
+        assert "`" not in zone_av
+        assert "Étape 6 — Atelier v1" in zone_av
+        assert "<script>alert(" not in zone_av
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in zone_av
+        assert "&lt;script&gt;alert(2)&lt;/script&gt;" in zone_av
+
+

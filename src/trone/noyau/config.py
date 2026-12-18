@@ -14,6 +14,18 @@ ADRESSE_DEFAUT = "127.0.0.1"
 PORT_DEFAUT = 8766
 DELAI_SIGNATURE_DEFAUT = 60
 
+DEPOTS_FORGE_DEFAUT: tuple[str, ...] = (
+    "banc",
+    "calculateur",
+    "enclume",
+    "archives",
+    "livre",
+    "trone",
+    "veille-ia",
+    "labo-moniteur",
+    "hub-mcp",
+)
+
 
 def _chemin(valeur: str | Path) -> Path:
     return Path(valeur).expanduser()
@@ -62,24 +74,18 @@ def _detecter_signature_depuis_allowed_signers(archives: Path) -> tuple[str, str
     return candidat_secours or ("", "")
 
 
-def _detecter_depots_depuis_labo(labo: Path) -> dict[str, Path]:
-    """Détecte les dépôts connus depuis <labo>/config.toml (clé 'racines') si présent."""
-    fichier = labo / "config.toml"
-    if not fichier.is_file():
-        return {}
-    try:
-        with fichier.open("rb") as flux:
-            donnees = tomllib.load(flux)
-    except (OSError, tomllib.TOMLDecodeError):
-        return {}
-    racines = donnees.get("racines")
-    if not isinstance(racines, list):
-        return {}
+def _est_depot_git(chemin: Path) -> bool:
+    return chemin.is_dir() and (chemin / ".git").exists()
+
+
+def _detecter_depots_forge_defaut(hub: Path) -> dict[str, Path]:
+    """Détecte les dépôts de code Git de la Forge présents à côté du hub (jamais `hub`)."""
+    parent = hub.parent
     resultat: dict[str, Path] = {}
-    for item in racines:
-        if isinstance(item, str) and item.strip():
-            p = _chemin(item)
-            resultat[p.name] = p
+    for nom in DEPOTS_FORGE_DEFAUT:
+        candidat = parent / nom
+        if _est_depot_git(candidat):
+            resultat[nom] = candidat
     return resultat
 
 
@@ -261,7 +267,7 @@ def charger_config(chemin: Path | None = None) -> Config:
             if isinstance(val, str) and val.strip()
         }
     else:
-        depots_connus = _detecter_depots_depuis_labo(labo)
+        depots_connus = _detecter_depots_forge_defaut(hub)
 
     binaires = _binaires_defaut()
     binaires_raw = donnees.get("binaires")

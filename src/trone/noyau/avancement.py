@@ -83,6 +83,13 @@ def blocages_projet(projet: Any) -> int:
     return 0
 
 
+def nettoyer_markdown(texte: Any) -> str:
+    """Retire les marques Markdown simples (**, __, `) sans toucher aux underscores simples."""
+    if texte is None:
+        return ""
+    return str(texte).replace("**", "").replace("__", "").replace("`", "").strip()
+
+
 def prochaine_etape_projet(projet: Any) -> str:
     """Extrait la prochaine étape lisible d'un projet (clé prioritaire : 'prochaine_etape')."""
     if not isinstance(projet, dict):
@@ -90,8 +97,55 @@ def prochaine_etape_projet(projet: Any) -> str:
     for cle in ("prochaine_etape", "prochaine"):
         val = projet.get(cle)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            return nettoyer_markdown(val)
     return ""
+
+
+def _nettoyer_projet(projet: Any) -> Any:
+    if not isinstance(projet, dict):
+        return projet
+    copie = dict(projet)
+    for cle in ("nom", "prochaine_etape", "prochaine", "phase"):
+        val = copie.get(cle)
+        if isinstance(val, str):
+            copie[cle] = nettoyer_markdown(val)
+    return copie
+
+
+def _nettoyer_attente(attente: Any) -> Any:
+    if isinstance(attente, str):
+        return nettoyer_markdown(attente)
+    if not isinstance(attente, dict):
+        return attente
+    copie = dict(attente)
+    for cle in ("quoi", "titre", "pourquoi", "quand"):
+        val = copie.get(cle)
+        if isinstance(val, str):
+            copie[cle] = nettoyer_markdown(val)
+    return copie
+
+
+def _nettoyer_veille(veille: Any) -> dict[str, Any] | None:
+    if not isinstance(veille, dict):
+        return None
+    copie = dict(veille)
+    for cle_liste in ("items", "trouvailles"):
+        brut = copie.get(cle_liste)
+        if isinstance(brut, list):
+            nettoyes: list[Any] = []
+            for item in brut:
+                if isinstance(item, str):
+                    nettoyes.append(nettoyer_markdown(item))
+                elif isinstance(item, dict):
+                    item_copie = dict(item)
+                    for champ in ("titre", "title", "nom", "source"):
+                        if isinstance(item_copie.get(champ), str):
+                            item_copie[champ] = nettoyer_markdown(item_copie[champ])
+                    nettoyes.append(item_copie)
+                else:
+                    nettoyes.append(item)
+            copie[cle_liste] = nettoyes
+    return copie
 
 
 def _compter_blocages(projets: list[Any]) -> int:
@@ -155,10 +209,11 @@ def avancement(cfg: Config) -> dict[str, Any]:
         return fallback
 
     projets_bruts = brut.get("projets") if isinstance(brut.get("projets"), list) else []
-    projets = _trier_forge_en_tete(projets_bruts)
-    attentes = brut.get("attentes") if isinstance(brut.get("attentes"), list) else []
+    projets = [_nettoyer_projet(p) for p in _trier_forge_en_tete(projets_bruts)]
+    attentes_brutes = brut.get("attentes") if isinstance(brut.get("attentes"), list) else []
+    attentes = [_nettoyer_attente(a) for a in attentes_brutes]
     delegations = brut.get("delegations") if isinstance(brut.get("delegations"), list) else []
-    veille = brut.get("veille") if isinstance(brut.get("veille"), dict) else None
+    veille = _nettoyer_veille(brut.get("veille"))
     livre = _filtrer_livre(brut.get("livre"))
 
     return {

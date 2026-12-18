@@ -11,7 +11,9 @@ from archives.catalogue import verifier as verifier_catalogue
 from archives.registre import Registre, verifier_contre_git
 
 from ._outils import (
+    TimeoutGroupeExpire,
     ecrire_json_atomique,
+    executer_avec_groupe,
     journaliser_vigie,
     maintenant_utc_iso,
     verrou_exclusif,
@@ -26,17 +28,25 @@ _FICHIER_MARQUEUR_ENVOI = "archives-envoi-attente.json"
 
 def _git(racine: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(
+        return executer_avec_groupe(
             ["git", "-C", str(racine), *args],
-            capture_output=True,
-            text=True,
             timeout=timeout,
-            check=False,
+            text=True,
         )
-    except subprocess.TimeoutExpired as exc:
+    except TimeoutGroupeExpire as exc:
         raise ErreurTrone("ECHEC_GIT", f"Commande git expirée ({args[0]}).") from exc
     except OSError as exc:
         raise ErreurTrone("ECHEC_GIT", f"Impossible d'exécuter git : {exc}") from exc
+
+
+def _git_dir(racine: Path) -> Path:
+    dot_git = racine / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    res = _git(racine, "rev-parse", "--absolute-git-dir")
+    if res.returncode == 0 and res.stdout.strip():
+        return Path(res.stdout.strip())
+    return dot_git
 
 
 def _est_chemin_registre(chemin: str) -> bool:
@@ -300,6 +310,15 @@ def enregistrer(cfg: Config) -> dict[str, Any]:
         message_occupe="Une opération sur les Archives est déjà en cours.",
     ):
         _verifier_git_pret(cfg.archives)
+        git_dir = _git_dir(cfg.archives)
+        index_lock = git_dir / "index.lock"
+        if index_lock.exists():
+            raise ErreurTrone(
+                "DEJA_EN_COURS",
+                "Enregistrement refusé : un autre git travaille sur les Archives.",
+                {"verrou_git": str(index_lock)},
+            )
+
         problemes = _verifier_archives_complet(cfg)
         if problemes:
             raise ErreurTrone(
@@ -338,18 +357,70 @@ def enregistrer(cfg: Config) -> dict[str, Any]:
         resume_msg = ", ".join(details_msg) if details_msg else "mise à jour"
         message_commit = f"Enregistrement registre ({resume_msg})"
 
+        # Vérifie une seconde fois juste avant le commit qu'aucun index.lock préexistant n'est apparu
+        index_lock_avant = index_lock.exists()
+        if index_lock_avant:
+            raise ErreurTrone(
+                "DEJA_EN_COURS",
+                "Enregistrement refusé : un autre git travaille sur les Archives.",
+                {"verrou_git": str(index_lock)},
+            )
+        next_locks_avant = {p.name for p in git_dir.glob("next-index-*.lock")}
+
         # Commit uniquement les chemins autorisés (la signature suit la config git du dépôt)
-        res_commit = _git(
-            cfg.archives,
+        cmd_commit = [
+            "git",
+            "-C",
+            str(cfg.archives),
             "commit",
             "--only",
             "-m",
             message_commit,
             "--",
             *chemins,
-            timeout=cfg.delai_signature + 15,
-        )
+        ]
+        try:
+            res_commit = executer_avec_groupe(
+                cmd_commit,
+                timeout=cfg.delai_signature,
+                text=True,
+            )
+        except TimeoutGroupeExpire as exc:
+            if not index_lock_avant and exc.groupe_mort:
+                try:
+                    index_lock.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                for candidat_lock in git_dir.glob("next-index-*.lock"):
+                    if candidat_lock.name not in next_locks_avant:
+                        try:
+                            candidat_lock.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            try:
+                _git(cfg.archives, "reset", "-q", "HEAD", "--", *chemins)
+            except ErreurTrone:
+                pass
+            raise ErreurTrone(
+                "TOUCH_ID_EXPIRE",
+                "Touch ID non confirmé à temps : rien n'a été enregistré.",
+                {"delai": cfg.delai_signature},
+            ) from exc
+        except OSError as exc:
+            try:
+                _git(cfg.archives, "reset", "-q", "HEAD", "--", *chemins)
+            except ErreurTrone:
+                pass
+            raise ErreurTrone(
+                "ECHEC_COMMIT",
+                f"Impossible d'exécuter git commit : {exc}",
+            ) from exc
+
         if res_commit.returncode != 0:
+            try:
+                _git(cfg.archives, "reset", "-q", "HEAD", "--", *chemins)
+            except ErreurTrone:
+                pass
             raise ErreurTrone(
                 "ECHEC_COMMIT",
                 "Le commit du registre a échoué ou a été refusé.",

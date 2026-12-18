@@ -65,6 +65,7 @@ _STATUT_PAR_CODE: dict[str, int] = {
     "CONFIG_INVALIDE": 400,
     "SIGNATURE_REFUSEE": 403,
     "SIGNATURE_INVALIDE": 403,
+    "TOUCH_ID_EXPIRE": 408,
     "EXPERIENCE_INTROUVABLE": 404,
     "ORDRE_INTROUVABLE": 404,
     "IDEE_INTROUVABLE": 404,
@@ -313,6 +314,7 @@ def _construire_compteur_approbations(cartes: list[dict[str, Any]]) -> dict[str,
         "total": len(cartes_preparees),
         "par_cartouche": par_cartouche,
         "nb_cartouches": len(par_cartouche),
+        "nb_deja_champion": sum(1 for c in cartes_preparees if c.get("etat") == "deja_champion"),
     }
 
 
@@ -488,6 +490,11 @@ def creer_app(
         res = await anyio.to_thread.run_sync(lambda: noyau.refuser(c, ident, motif=motif))
         return JSONResponse({"version_api": noyau.VERSION_API, **res})
 
+    async def api_classer_deja_champions(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        nb = await anyio.to_thread.run_sync(noyau.classer_deja_champions, c)
+        return JSONResponse({"version_api": noyau.VERSION_API, "classees": nb})
+
     async def api_rapport(request: Request) -> JSONResponse:
         c = obtenir_cfg()
         ident = request.path_params["ident"]
@@ -658,6 +665,21 @@ def creer_app(
         liste = await anyio.to_thread.run_sync(noyau.ordres, c)
         return rendre("_ordres.html", {"ordres": _preparer_ordres_affichage(liste)})
 
+    async def fragment_zone_ordres(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+
+        def _charger_zone_ordres() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            return noyau.options_ordres(c), noyau.ordres(c)
+
+        opts, liste = await anyio.to_thread.run_sync(_charger_zone_ordres)
+        return rendre(
+            "_zone_ordres.html",
+            {
+                "options_ordres": opts,
+                "ordres": _preparer_ordres_affichage(liste),
+            },
+        )
+
     async def fragment_sortie_ordre(request: Request) -> HTMLResponse:
         c = obtenir_cfg()
         ident = request.path_params["ident"]
@@ -751,7 +773,7 @@ def creer_app(
                 "message_ok": message_ok,
                 "message_erreur": message_erreur,
             },
-            headers={"HX-Trigger": "trone-maj-archives"},
+            headers={"HX-Trigger": "trone-maj-archives, trone-decision"},
         )
 
     async def action_refuser(request: Request) -> HTMLResponse:
@@ -774,7 +796,30 @@ def creer_app(
                 "message_ok": message_ok,
                 "message_erreur": message_erreur,
             },
-            headers={"HX-Trigger": "trone-maj-archives"},
+            headers={"HX-Trigger": "trone-maj-archives, trone-decision"},
+        )
+
+    async def action_classer_deja_champions(_request: Request) -> HTMLResponse:
+        c = obtenir_cfg()
+        message_ok: str | None = None
+        message_erreur: str | None = None
+        try:
+            nb = await anyio.to_thread.run_sync(noyau.classer_deja_champions, c)
+            if nb > 0:
+                message_ok = f"{nb} carte(s) déjà champion classée(s) au registre."
+            else:
+                message_ok = "Aucune carte déjà champion à classer."
+        except ErreurTrone as exc:
+            message_erreur = f"[{exc.code}] {exc.message}"
+        cartes = await anyio.to_thread.run_sync(noyau.file_approbation, c)
+        return rendre(
+            "_approbations.html",
+            {
+                "approbations": _construire_compteur_approbations(cartes),
+                "message_ok": message_ok,
+                "message_erreur": message_erreur,
+            },
+            headers={"HX-Trigger": "trone-maj-archives, trone-decision"},
         )
 
     async def action_lancer_ordre(request: Request) -> HTMLResponse:
@@ -883,12 +928,14 @@ def creer_app(
         Route("/fragments/approbations", fragment_approbations, methods=["GET"]),
         Route("/fragments/experiences/{ident:str}/rapport", fragment_rapport, methods=["GET"]),
         Route("/fragments/avancement", fragment_avancement, methods=["GET"]),
+        Route("/fragments/zone-ordres", fragment_zone_ordres, methods=["GET"]),
         Route("/fragments/ordres", fragment_ordres, methods=["GET"]),
         Route("/fragments/ordres/{ident:str}/sortie", fragment_sortie_ordre, methods=["GET"]),
         Route("/fragments/catalogue", fragment_catalogue, methods=["GET"]),
         Route("/fragments/archives", fragment_archives, methods=["GET"]),
         Route("/actions/idees", action_noter_idee, methods=["POST"]),
         Route("/actions/idees/{ident:str}", action_changer_idee, methods=["POST"]),
+        Route("/actions/approbations/classer-deja-champions", action_classer_deja_champions, methods=["POST"]),
         Route("/actions/approbations/{ident:str}/promouvoir", action_promouvoir, methods=["POST"]),
         Route("/actions/approbations/{ident:str}/refuser", action_refuser, methods=["POST"]),
         Route("/actions/ordres", action_lancer_ordre, methods=["POST"]),
@@ -900,6 +947,7 @@ def creer_app(
         Route("/api/brief", api_brief, methods=["GET"]),
         Route("/api/visite", api_visite, methods=["POST"]),
         Route("/api/approbations", api_approbations, methods=["GET"]),
+        Route("/api/approbations/classer-deja-champions", api_classer_deja_champions, methods=["POST"]),
         Route("/api/approbations/{ident:str}/promouvoir", api_promouvoir, methods=["POST"]),
         Route("/api/approbations/{ident:str}/refuser", api_refuser, methods=["POST"]),
         Route("/api/experiences/{ident:str}/rapport", api_rapport, methods=["GET"]),

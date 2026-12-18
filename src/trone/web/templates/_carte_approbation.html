@@ -10,6 +10,12 @@
     </div>
   </div>
 
+  {% if carte.etat == "deja_champion" %}
+    <div class="msg-ok">
+      Rien à décider : ce challenger est déjà le champion.
+    </div>
+  {% endif %}
+
   {% if carte.champion_actuel_empreinte != carte.champion_teste_empreinte %}
     <div class="msg-avert" hx-disable>
       Champion testé : <code>{{ carte.champion_teste }}</code> — Champion actuel : <code>{{ carte.champion_actuel }}</code>.

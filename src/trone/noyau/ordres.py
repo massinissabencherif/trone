@@ -67,6 +67,36 @@ def _lister_cartouches(cfg: Config) -> list[Cartouche]:
     return resultat
 
 
+def _depot_connu_pour_champion(cfg: Config, champ: dict[str, Any] | None) -> str | None:
+    """Retourne le nom du dépôt connu correspondant au champion actuel, ou None."""
+    if champ is None:
+        return None
+    variante = str(champ.get("variante") or "").strip()
+    if not variante:
+        return None
+    chemin_str, sep, _ref = variante.rpartition("@")
+    cible_str = chemin_str.strip() if sep else variante
+    if not cible_str:
+        return None
+    if cible_str in cfg.depots_connus:
+        return cible_str
+    cible_path = Path(cible_str).expanduser()
+    try:
+        cible_res = cible_path.resolve()
+    except OSError:
+        cible_res = cible_path
+    for nom, chemin in sorted(cfg.depots_connus.items()):
+        chemin_exp = chemin.expanduser()
+        if cible_path == chemin_exp:
+            return nom
+        try:
+            if cible_res == chemin_exp.resolve():
+                return nom
+        except OSError:
+            continue
+    return None
+
+
 def options_ordres(cfg: Config) -> dict[str, Any]:
     """Expose les choix autorisés pour le formulaire des ordres."""
     cartouches_info: list[dict[str, Any]] = []
@@ -84,6 +114,7 @@ def options_ordres(cfg: Config) -> dict[str, Any]:
                 "passages_min": 2 if c.mode_verdict == "non-regression" else PASSAGES_MIN,
                 "passages_max": PASSAGES_MAX,
                 "champion_actuel": champ,
+                "challenger_defaut": _depot_connu_pour_champion(cfg, champ),
             }
         )
     depots = [

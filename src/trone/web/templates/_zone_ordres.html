@@ -1,0 +1,111 @@
+<div class="zone-titre">
+  <h2>③ Ordres</h2>
+</div>
+
+<div class="grille-ordres-forms">
+  <form
+    class="form-ordre"
+    hx-post="/actions/ordres"
+    hx-target="#ordres-contenu"
+    hx-swap="outerHTML"
+    data-confirm-message="Confirmer le lancement d'une expérience du Banc ?"
+  >
+    <h3>Lancer une expérience du Banc</h3>
+    <input type="hidden" name="type" value="banc">
+    {% set premiere_cartouche = options_ordres.cartouches[0] if options_ordres.cartouches else none %}
+    {% set challenger_defaut = premiere_cartouche.challenger_defaut if premiere_cartouche else none %}
+    <label class="champ-ligne">
+      <span>Cartouche</span>
+      <select id="ordre-banc-cartouche" name="cartouche" required>
+        {% for c in options_ordres.cartouches %}
+          <option
+            value="{{ c.nom }}"
+            data-champion="{{ c.champion_actuel.variante if c.champion_actuel else '' }}"
+            data-challenger-defaut="{{ c.challenger_defaut or '' }}"
+            data-passages-defaut="{{ c.passages_defaut }}"
+            data-passages-min="{{ c.passages_min }}"
+          >{{ c.nom }}</option>
+        {% else %}
+          <option value="">Aucune cartouche disponible</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="champ-ligne">
+      <span>Challenger (dépôt connu)</span>
+      <select id="ordre-banc-challenger" name="challenger" required>
+        {% if options_ordres.depots_connus %}
+          <option value=""{% if not challenger_defaut %} selected{% endif %}>— choisir —</option>
+          {% for d in options_ordres.depots_connus %}
+            <option value="{{ d.nom }}"{% if challenger_defaut == d.nom %} selected{% endif %}>{{ d.nom }}</option>
+          {% endfor %}
+        {% else %}
+          <option value="">Aucun dépôt connu</option>
+        {% endif %}
+      </select>
+    </label>
+    <label class="champ-ligne">
+      <span>Référence Git (ref)</span>
+      <input type="text" name="ref" value="HEAD" required>
+    </label>
+    <label class="champ-ligne">
+      <span>Champion (facultatif, pré-rempli)</span>
+      <input
+        id="ordre-banc-champion"
+        type="text"
+        name="champion"
+        value="{{ premiere_cartouche.champion_actuel.variante if premiere_cartouche and premiere_cartouche.champion_actuel else '' }}"
+        placeholder="Champion actuel"
+      >
+    </label>
+    <label class="champ-ligne">
+      <span>Passages (1–20)</span>
+      <input
+        id="ordre-banc-passages"
+        type="number"
+        name="passages"
+        min="{{ premiere_cartouche.passages_min if premiere_cartouche else 1 }}"
+        max="20"
+        value="{{ premiere_cartouche.passages_defaut if premiere_cartouche else 2 }}"
+        required
+      >
+    </label>
+    <button type="submit" class="btn btn-primaire" {% if not options_ordres.cartouches or not options_ordres.depots_connus %}disabled{% endif %}>
+      Lancer l'expérience
+    </button>
+  </form>
+
+  <form
+    class="form-ordre"
+    hx-post="/actions/ordres"
+    hx-target="#ordres-contenu"
+    hx-swap="outerHTML"
+    data-confirm-message="Confirmer le lancement de la veille (veille-vps collecter) ?"
+  >
+    <h3>Lancer la veille</h3>
+    <input type="hidden" name="type" value="veille">
+    <p class="vide">Exécute <code>veille-vps collecter</code> en processus détaché.</p>
+    <button type="submit" class="btn">Lancer la veille</button>
+  </form>
+
+  <form
+    class="form-ordre"
+    hx-post="/actions/ordres"
+    hx-target="#ordres-contenu"
+    hx-swap="outerHTML"
+    data-confirm-message="Confirmer l'ancrage horodaté du registre ?"
+  >
+    <h3>Ancrer le registre</h3>
+    <input type="hidden" name="type" value="ancrer">
+    <label class="champ-ligne">
+      <span>Autorité d'horodatage</span>
+      <select name="autorite" required>
+        {% for aut in options_ordres.autorites %}
+          <option value="{{ aut }}">{{ aut }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="btn">Ancrer le registre</button>
+  </form>
+</div>
+
+{% include "_ordres.html" %}

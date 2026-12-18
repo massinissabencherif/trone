@@ -636,6 +636,49 @@ def refuser(cfg: Config, ident: str, motif: str = "") -> dict[str, Any]:
         return {"id": ident, "motif": motif_propre, "entree": entree}
 
 
+def classer_deja_champions(cfg: Config) -> int:
+    """Classe en une fois toutes les cartes `deja_champion` (une entrée refus par carte)."""
+    with verrou_exclusif(
+        cfg.verrou_archives,
+        bloquant=False,
+        message_occupe="Une opération sur les Archives est déjà en cours.",
+    ):
+        registre = _verifier_registre_sain(cfg)
+        cartes, _avertissements = file_approbation_avec_avertissements(cfg)
+        cibles = [c for c in cartes if c.etat == "deja_champion"]
+        classees = 0
+        for carte in cibles:
+            ident = valider_ident(carte.id, nom_objet="identifiant d'expérience")
+            if registre.contient(_id_promotion(ident)) or registre.contient(_id_refus(ident)):
+                continue
+            entree = registre.ajouter_si_absent(
+                type="decision",
+                id=_id_refus(ident),
+                objet=f"Refus {carte.cartouche} ({ident}) : déjà champion",
+                empreintes={
+                    "champion": carte.champion_teste_empreinte,
+                    "challenger": carte.challenger_empreinte,
+                },
+                origine="trone",
+                donnees={
+                    "experience": ident,
+                    "cartouche": carte.cartouche,
+                    "decision": "refuser",
+                    "motif": "déjà champion",
+                },
+            )
+            if entree is not None:
+                classees += 1
+                journaliser_vigie(
+                    cfg.labo,
+                    type_evenement="decision",
+                    resume=f"Refus {carte.cartouche} ({ident})",
+                    detail="déjà champion",
+                    statut="refuse",
+                )
+        return classees
+
+
 def verifier_promotion(cfg: Config, ident: str) -> dict[str, Any]:
     """Vérifie la cohérence anti-transplantation puis la signature SSH forge-trone d'une promotion."""
     ident = valider_ident(ident, nom_objet="identifiant d'expérience")

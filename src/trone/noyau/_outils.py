@@ -6,7 +6,10 @@ import fcntl
 import json
 import os
 import secrets
-from collections.abc import Iterator
+import signal
+import subprocess
+import time
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -158,3 +161,107 @@ def journaliser_vigie(
                 fcntl.flock(flux, fcntl.LOCK_UN)
     except OSError:
         pass
+
+
+class TimeoutGroupeExpire(subprocess.TimeoutExpired):
+    """Timeout d'un sous-processus lancé dans son propre groupe, avec état d'arrêt du groupe."""
+
+    def __init__(self, cmd: Any, timeout: float, *, groupe_mort: bool) -> None:
+        super().__init__(cmd, timeout)
+        self.groupe_mort = groupe_mort
+
+
+def _groupe_vivant(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _tuer_groupe(
+    proc: subprocess.Popen[Any],
+    *,
+    delai_sigterm: float = 0.5,
+    delai_sigkill: float = 1.0,
+) -> bool:
+    """Envoie SIGTERM puis SIGKILL à tout le groupe de processus de `proc`.
+
+    Retourne True lorsque le processus principal et tout son groupe sont confirmés morts.
+    """
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    limite = time.monotonic() + delai_sigterm
+    while time.monotonic() < limite:
+        if proc.poll() is not None and not _groupe_vivant(pgid):
+            return True
+        time.sleep(0.02)
+
+    if proc.poll() is None or _groupe_vivant(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        limite_kill = time.monotonic() + delai_sigkill
+        while time.monotonic() < limite_kill:
+            if proc.poll() is not None and not _groupe_vivant(pgid):
+                return True
+            time.sleep(0.02)
+
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+    return proc.poll() is not None and not _groupe_vivant(pgid)
+
+
+def executer_avec_groupe(
+    cmd: Sequence[str],
+    *,
+    input_data: bytes | str | None = None,
+    timeout: float = 60,
+    text: bool = False,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    """Lance une commande dans une nouvelle session et tue tout le groupe au délai dépassé."""
+    proc = subprocess.Popen(
+        list(cmd),
+        stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        start_new_session=True,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input_data, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        groupe_mort = _tuer_groupe(proc)
+        for flux in (proc.stdin, proc.stdout, proc.stderr):
+            if flux is not None:
+                try:
+                    flux.close()
+                except OSError:
+                    pass
+        raise TimeoutGroupeExpire(cmd, timeout, groupe_mort=groupe_mort) from exc
+    return subprocess.CompletedProcess(list(cmd), proc.returncode, stdout, stderr)
+

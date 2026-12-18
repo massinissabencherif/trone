@@ -218,3 +218,125 @@ def test_etat_archives_detecte_avance_par_rapport_a_branche_distante_sans_upstre
     assert etat["upstream_configure"] is False
     assert etat["envoi_en_attente"] is True
     assert etat["commits_en_avance"] == 1
+
+
+def test_enregistrer_timeout_signature_tue_groupe_retire_index_lock_et_laisse_depot_propre(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    import os
+    import sys
+    from dataclasses import replace
+
+    cfg = replace(env_trone["cfg"], delai_signature=1)
+    archives_dir: Path = env_trone["archives"]
+
+    reg = Registre(cfg.registre_chemin)
+    reg.ajouter_si_absent(
+        type="decision",
+        id="forge:decision:timeout-1",
+        objet="Décision avant timeout Touch ID",
+        empreintes={},
+        origine="trone",
+    )
+
+    pids_file = tmp_path / "signer-pids.txt"
+    index_lock = archives_dir / ".git" / "index.lock"
+    faux_signataire = tmp_path / "faux-ssh-signer.py"
+    faux_signataire.write_text(
+        f"""#!{sys.executable}
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Simule un sous-processus enfant (ex. ssh-keygen -Y sign) qui ignore SIGTERM
+enfant = subprocess.Popen(
+    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+)
+# Simule un verrou index.lock posé pendant ce commit si git ne l'a pas déjà posé
+lock = Path({str(index_lock)!r})
+if not lock.exists():
+    lock.write_text("lock-cree-par-ce-commit\\n", encoding="utf-8")
+Path({str(pids_file)!r}).write_text(f"{{os.getpid()}}\\n{{enfant.pid}}\\n", encoding="utf-8")
+time.sleep(60)
+""",
+        encoding="utf-8",
+    )
+    faux_signataire.chmod(0o755)
+
+    git(archives_dir, "config", "commit.gpgsign", "true")
+    git(archives_dir, "config", "gpg.format", "ssh")
+    git(archives_dir, "config", "user.signingkey", str(env_trone["cle_privee"].with_suffix(".pub")))
+    git(archives_dir, "config", "gpg.ssh.program", str(faux_signataire))
+
+    nb_commits_avant = int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip())
+
+    try:
+        with pytest.raises(ErreurTrone) as exc:
+            enregistrer(cfg)
+
+        assert exc.value.code == "TOUCH_ID_EXPIRE"
+        assert exc.value.message == "Touch ID non confirmé à temps : rien n'a été enregistré."
+
+        # Plus aucun processus du groupe (signataire ni enfant) ne doit être vivant
+        assert pids_file.is_file()
+        pids = [int(ligne) for ligne in pids_file.read_text(encoding="utf-8").splitlines() if ligne.strip()]
+        assert len(pids) == 2
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+
+        # Aucun index.lock laissé sur le dépôt
+        assert not index_lock.exists()
+        assert not list((archives_dir / ".git").glob("next-index-*.lock"))
+
+        # État du dépôt inchangé : pas de nouveau commit, entrée toujours en attente, index propre
+        assert int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip()) == nb_commits_avant
+        assert git(archives_dir, "diff", "--cached", "--name-only").stdout.strip() == ""
+        etat = etat_archives(cfg)
+        assert etat["entrees_non_commitees"] == 1
+        assert etat["a_enregistrer"] is True
+    finally:
+        if pids_file.is_file():
+            import signal
+
+            for ligne in pids_file.read_text(encoding="utf-8").splitlines():
+                if ligne.strip().isdigit():
+                    try:
+                        os.kill(int(ligne.strip()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+
+def test_enregistrer_refuse_si_index_lock_preexistant_sans_le_supprimer(
+    env_trone: dict[str, Any],
+) -> None:
+    cfg = env_trone["cfg"]
+    archives_dir: Path = env_trone["archives"]
+
+    reg = Registre(cfg.registre_chemin)
+    reg.ajouter_si_absent(
+        type="decision",
+        id="forge:decision:lock-preexistant",
+        objet="Décision avec verrou préexistant",
+        empreintes={},
+        origine="trone",
+    )
+
+    index_lock = archives_dir / ".git" / "index.lock"
+    index_lock.write_text("autre-git-en-cours\n", encoding="utf-8")
+
+    nb_commits_avant = int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip())
+
+    with pytest.raises(ErreurTrone) as exc:
+        enregistrer(cfg)
+
+    assert "un autre git travaille sur les archives" in exc.value.message.lower()
+    # Le verrou préexistant n'a PAS été touché ni supprimé
+    assert index_lock.is_file()
+    assert index_lock.read_text(encoding="utf-8") == "autre-git-en-cours\n"
+    assert int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip()) == nb_commits_avant
+    assert etat_archives(cfg)["entrees_non_commitees"] == 1
+

@@ -7,13 +7,25 @@
 >
   <div class="zone-titre">
     <h2>① À approuver</h2>
-    <span class="compteur">
-      {% if approbations.total == 0 %}
-        0 carte
-      {% else %}
-        {{ approbations.total }} carte{% if approbations.total > 1 %}s{% endif %} ({{ approbations.nb_cartouches }} cartouche{% if approbations.nb_cartouches > 1 %}s{% endif %})
+    <div class="form-inline">
+      <span class="compteur">
+        {% if approbations.total == 0 %}
+          0 carte
+        {% else %}
+          {{ approbations.total }} carte{% if approbations.total > 1 %}s{% endif %} ({{ approbations.nb_cartouches }} cartouche{% if approbations.nb_cartouches > 1 %}s{% endif %})
+        {% endif %}
+      </span>
+      {% if approbations.nb_deja_champion > 0 %}
+        <form
+          class="form-inline"
+          hx-post="/actions/approbations/classer-deja-champions"
+          hx-target="#approbations-contenu"
+          hx-swap="outerHTML"
+        >
+          <button type="submit" class="btn btn-petit">Tout classer</button>
+        </form>
       {% endif %}
-    </span>
+    </div>
   </div>
 
   {% if message_ok %}

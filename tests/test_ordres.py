@@ -48,6 +48,43 @@ def test_options_ordres_liste_cartouches_depots_et_autorites(env_trone: dict[str
     assert opts["autorites"] == ["freetsa", "digicert"]
 
 
+def test_options_ordres_challenger_defaut_selon_champion_actuel(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    from tests.conftest import init_depot_git
+
+    autre_depot, _ = init_depot_git(tmp_path / "aaa-autre")
+    inconnu_depot, sha_inconnu = init_depot_git(tmp_path / "depot-inconnu")
+    cfg = replace(
+        env_trone["cfg"],
+        depots_connus={"aaa-autre": autre_depot, "veille-ia": env_trone["depot_cible"]},
+    )
+
+    # 1. Aucun champion défini -> challenger_defaut est None (jamais le 1er dépôt de la liste)
+    opts0 = options_ordres(cfg)
+    c0 = next(c for c in opts0["cartouches"] if c["nom"] == "tests-python")
+    assert c0["challenger_defaut"] is None
+
+    # 2. Champion sur un dépôt connu (veille-ia) -> challenger_defaut == "veille-ia"
+    cfg.champions_dossier.mkdir(parents=True, exist_ok=True)
+    (cfg.champions_dossier / "tests-python.toml").write_text(
+        f'variante = "{env_trone["depot_cible"]}@{env_trone["sha_v2"]}"\ndefini_le = "2026-12-18T00:00:00+01:00"\n',
+        encoding="utf-8",
+    )
+    opts1 = options_ordres(cfg)
+    c1 = next(c for c in opts1["cartouches"] if c["nom"] == "tests-python")
+    assert c1["challenger_defaut"] == "veille-ia"
+
+    # 3. Champion sur un dépôt hors depots_connus -> challenger_defaut est None
+    (cfg.champions_dossier / "tests-python.toml").write_text(
+        f'variante = "{inconnu_depot}@{sha_inconnu}"\ndefini_le = "2026-12-18T00:00:00+01:00"\n',
+        encoding="utf-8",
+    )
+    opts2 = options_ordres(cfg)
+    c2 = next(c for c in opts2["cartouches"] if c["nom"] == "tests-python")
+    assert c2["challenger_defaut"] is None
+
+
 def test_validation_stricte_parametres_ref_tiret_et_passages(env_trone: dict[str, Any]) -> None:
     cfg = env_trone["cfg"]
 

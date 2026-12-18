@@ -314,3 +314,52 @@ def test_api_idees_lister_creer_et_changer_etat(env_trone: dict[str, Any]) -> No
         r_404 = client.patch("/api/idees/idee-inexistante", json={"etat": "classee"}, headers=hdrs)
         assert r_404.status_code == 404
         assert r_404.json()["code"] == "IDEE_INTROUVABLE"
+
+
+def test_api_classer_deja_champions(env_trone: dict[str, Any]) -> None:
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2, v3 = env_trone["sha_v1"], env_trone["sha_v2"], env_trone["sha_v3"]
+
+    cfg.champions_dossier.mkdir(parents=True, exist_ok=True)
+    (cfg.champions_dossier / "tests-python.toml").write_text(
+        f'variante = "{depot}@{v2}"\ndefini_le = "2026-12-18T00:00:00+01:00"\n',
+        encoding="utf-8",
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-api-deja-1",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-api-deja-2",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+    )
+    creer_experience(
+        env_trone["labo"],
+        "exp-api-a-decider",
+        champion_depot=depot,
+        champion_sha=v2,
+        challenger_depot=depot,
+        challenger_sha=v3,
+    )
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        hdrs = _headers_bearer(cfg)
+        r = client.post("/api/approbations/classer-deja-champions", headers=hdrs)
+        assert r.status_code == 200
+        assert r.json() == {"version_api": 1, "classees": 2}
+
+        r_app = client.get("/api/approbations", headers=hdrs)
+        assert [c["id"] for c in r_app.json()["cartes"]] == ["exp-api-a-decider"]
+

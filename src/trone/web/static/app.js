@@ -32,6 +32,7 @@
 
   // ── Bandeau d'attente Touch ID (jusqu'à 60 s) ───────────────────────────────
   const bandeauTouchId = document.getElementById("bandeau-touch-id");
+  let requetesTouchIdEnCours = 0;
 
   function definirAttenteTouchId(actif, element) {
     if (bandeauTouchId) {
@@ -52,16 +53,36 @@
     return Boolean(elt.closest("[data-touch-id='true']"));
   }
 
+  function estRafraichissementFragment(evt) {
+    const cfg = evt.detail && evt.detail.requestConfig;
+    const chemin = (cfg && cfg.path) || (evt.detail && evt.detail.pathInfo && evt.detail.pathInfo.requestPath) || "";
+    const verbe = ((cfg && cfg.verb) || "get").toLowerCase();
+    return verbe === "get" && chemin.startsWith("/fragments/");
+  }
+
   document.body.addEventListener("htmx:beforeRequest", (evt) => {
-    if (estActionTouchId(evt.detail && evt.detail.elt)) {
-      definirAttenteTouchId(true, evt.detail.elt);
+    const elt = evt.detail && evt.detail.elt;
+    if (estActionTouchId(elt)) {
+      requetesTouchIdEnCours += 1;
+      definirAttenteTouchId(true, elt);
+    } else if (requetesTouchIdEnCours > 0 && estRafraichissementFragment(evt)) {
+      // Ne pas écraser le formulaire ni le bouton pendant l'attente Touch ID
+      evt.preventDefault();
     }
   });
 
-  for (const nomEvt of ["htmx:afterRequest", "htmx:responseError", "htmx:sendError"]) {
+  for (const nomEvt of [
+    "htmx:afterRequest",
+    "htmx:responseError",
+    "htmx:sendError",
+    "htmx:sendAbort",
+    "htmx:timeout",
+  ]) {
     document.body.addEventListener(nomEvt, (evt) => {
-      if (estActionTouchId(evt.detail && evt.detail.elt)) {
-        definirAttenteTouchId(false, evt.detail.elt);
+      const elt = evt.detail && evt.detail.elt;
+      if (estActionTouchId(elt)) {
+        requetesTouchIdEnCours = Math.max(0, requetesTouchIdEnCours - 1);
+        definirAttenteTouchId(requetesTouchIdEnCours > 0, elt);
       }
     });
   }
@@ -89,14 +110,18 @@
     }
   });
 
-  // ── Synchronisation cartouche -> champion actuel & passages (ordre Banc) ───
+  // ── Synchronisation cartouche -> champion actuel, challenger & passages ────
   function synchroniserCartoucheBanc() {
     const select = document.getElementById("ordre-banc-cartouche");
+    const selectChallenger = document.getElementById("ordre-banc-challenger");
     const champChampion = document.getElementById("ordre-banc-champion");
     const champPassages = document.getElementById("ordre-banc-passages");
     if (!select) return;
     const opt = select.options[select.selectedIndex];
     if (!opt) return;
+    if (selectChallenger) {
+      selectChallenger.value = opt.getAttribute("data-challenger-defaut") || "";
+    }
     if (champChampion) {
       champChampion.value = opt.getAttribute("data-champion") || "";
     }
@@ -108,10 +133,11 @@
     }
   }
 
-  const selectCartouche = document.getElementById("ordre-banc-cartouche");
-  if (selectCartouche) {
-    selectCartouche.addEventListener("change", synchroniserCartoucheBanc);
-  }
+  document.body.addEventListener("change", (evt) => {
+    if (evt.target && evt.target.id === "ordre-banc-cartouche") {
+      synchroniserCartoucheBanc();
+    }
+  });
 
   // Bouton « Relancer contre le champion actuel » sur une carte obsolète
   document.body.addEventListener("click", (evt) => {

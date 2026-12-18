@@ -32,6 +32,9 @@ signataire = "~/.local/bin/forge-signer"
 delai_signature = 60
 
 [depots_connus]
+# Facultatif : par défaut, le Trône détecte les dépôts Git de code de la Forge
+# présents à côté du hub (banc, calculateur, enclume, archives, livre, trone,
+# veille-ia, labo-moniteur, hub-mcp ; jamais hub). Cette section les remplace.
 veille-ia = "~/Desktop/veille-ia"
 
 [binaires]
