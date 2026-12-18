@@ -75,11 +75,18 @@ def test_api_sante_etat_brief_et_approbations_promouvoir_refuser_rapport(
         assert data_etat["approbations"]["total"] == 2
         assert not cfg.etat_chemin.exists()
 
-        # GET /api/brief marque derniere_visite
+        # GET /api/brief reste pur (ne marque jamais derniere_visite)
         r_brief = client.get("/api/brief", headers=hdrs)
         assert r_brief.status_code == 200
         assert r_brief.json()["version_api"] == 1
         assert 3 <= len(r_brief.json()["phrases"]) <= 6
+        assert not cfg.etat_chemin.exists()
+
+        # POST /api/visite marque derniere_visite
+        r_visite = client.post("/api/visite", headers=hdrs)
+        assert r_visite.status_code == 200
+        assert r_visite.json()["version_api"] == 1
+        assert r_visite.json()["derniere_visite"]
         assert cfg.etat_chemin.is_file()
 
         # GET /api/approbations

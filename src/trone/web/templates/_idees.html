@@ -18,17 +18,21 @@
               <span class="carte-meta">· {{ idee.cree_le | date_courte }}</span>
             </div>
             <div class="idee-actions">
-              {% if idee.etat != "retenue" %}
-                <form hx-post="/actions/idees/{{ idee.id }}" hx-target="#idees-contenu" hx-swap="outerHTML">
-                  <input type="hidden" name="etat" value="retenue">
-                  <button type="submit" class="btn btn-petit">Retenir</button>
-                </form>
-              {% endif %}
-              {% if idee.etat != "classee" %}
-                <form hx-post="/actions/idees/{{ idee.id }}" hx-target="#idees-contenu" hx-swap="outerHTML">
-                  <input type="hidden" name="etat" value="classee">
-                  <button type="submit" class="btn btn-petit">Classer</button>
-                </form>
+              {% if idee.ident_valide %}
+                {% if idee.etat != "retenue" %}
+                  <form hx-post="{{ idee.url_changer }}" hx-target="#idees-contenu" hx-swap="outerHTML">
+                    <input type="hidden" name="etat" value="retenue">
+                    <button type="submit" class="btn btn-petit">Retenir</button>
+                  </form>
+                {% endif %}
+                {% if idee.etat != "classee" %}
+                  <form hx-post="{{ idee.url_changer }}" hx-target="#idees-contenu" hx-swap="outerHTML">
+                    <input type="hidden" name="etat" value="classee">
+                    <button type="submit" class="btn btn-petit">Classer</button>
+                  </form>
+                {% endif %}
+              {% else %}
+                <div class="msg-avert" role="alert" hx-disable>{{ idee.avertissement_ident }}</div>
               {% endif %}
             </div>
           </li>

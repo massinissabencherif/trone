@@ -1,6 +1,6 @@
 <div
   id="approbations-contenu"
-  data-carte-ids="{{ approbations.cartes | map(attribute='id') | join(',') }}"
+  data-carte-ids="{{ approbations.cartes | selectattr('ident_valide') | map(attribute='id') | join(',') }}"
   hx-get="/fragments/approbations"
   hx-trigger="every 10s"
   hx-swap="outerHTML"

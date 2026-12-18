@@ -9,7 +9,7 @@
   {% if ordres %}
     <div>
       {% for o in ordres[:15] %}
-        <div class="ordre-item" data-ordre-id="{{ o.id }}">
+        <div id="{{ o.dom_id }}" class="ordre-item" data-ordre-id="{{ o.id }}">
           <div class="ordre-ligne">
             <div hx-disable>
               <span class="badge badge-{{ o.statut }}">{{ o.statut | libelle_statut_ordre }}</span>
@@ -21,15 +21,21 @@
                 {% if o.verdict %} · verdict : <strong>{{ o.verdict }}</strong>{% endif %}
               </span>
             </div>
-            <button
-              type="button"
-              class="btn btn-petit"
-              hx-get="/fragments/ordres/{{ o.id }}/sortie"
-              hx-target="#sortie-{{ o.id }}"
-              hx-swap="innerHTML"
-            >Sortie (200 lignes)</button>
+            {% if o.ident_valide %}
+              <button
+                type="button"
+                class="btn btn-petit"
+                hx-get="{{ o.url_sortie }}"
+                hx-target="#{{ o.sortie_dom_id }}"
+                hx-swap="innerHTML"
+              >Sortie (200 lignes)</button>
+            {% endif %}
           </div>
-          <div id="sortie-{{ o.id }}"></div>
+          {% if o.ident_valide %}
+            <div id="{{ o.sortie_dom_id }}"></div>
+          {% else %}
+            <div class="msg-avert" role="alert" hx-disable>{{ o.avertissement_ident }}</div>
+          {% endif %}
         </div>
       {% endfor %}
     </div>

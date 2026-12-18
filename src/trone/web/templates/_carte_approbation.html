@@ -1,6 +1,6 @@
-<article class="carte" data-carte-id="{{ carte.id }}" data-carte-etat="{{ carte.etat }}">
-  <div class="carte-tete">
-    <div class="carte-chemin" hx-disable>
+<article id="{{ carte.dom_id }}" class="carte" data-carte-id="{{ carte.id }}" data-carte-etat="{{ carte.etat }}">
+  <div class="carte-tete" hx-disable>
+    <div class="carte-chemin">
       <span>{{ carte.cartouche }}</span> ·
       <span>{{ carte.champion_teste }}</span> → <span>{{ carte.challenger }}</span>
     </div>
@@ -46,68 +46,72 @@
     </ul>
   {% endif %}
 
-  <div class="carte-actions">
-    {% if carte.etat == "deja_champion" %}
-      <form
-        class="form-inline"
-        hx-post="/actions/approbations/{{ carte.id }}/refuser"
-        hx-target="#approbations-contenu"
-        hx-swap="outerHTML"
-      >
-        <input type="hidden" name="motif" value="déjà champion">
-        <button type="submit" class="btn">Classer</button>
-      </form>
-    {% else %}
-      <form
-        class="form-inline"
-        data-touch-id="true"
-        hx-post="/actions/approbations/{{ carte.id }}/promouvoir"
-        hx-target="#approbations-contenu"
-        hx-swap="outerHTML"
-      >
-        <input type="hidden" name="champion_attendu" value="{{ carte.champion_actuel_empreinte }}">
-        <button
-          type="submit"
-          class="btn btn-primaire"
-          {% if not carte.peut_promouvoir %}disabled{% endif %}
-        >Promouvoir · Touch ID</button>
-      </form>
-
-      <form
-        class="form-inline"
-        hx-post="/actions/approbations/{{ carte.id }}/refuser"
-        hx-target="#approbations-contenu"
-        hx-swap="outerHTML"
-      >
-        <input
-          type="text"
-          name="motif"
-          value="{% if carte.etat == 'obsolete' %}remplacée{% endif %}"
-          placeholder="Motif (facultatif)"
-          aria-label="Motif du refus"
-          maxlength="500"
+  {% if carte.ident_valide %}
+    <div class="carte-actions">
+      {% if carte.etat == "deja_champion" %}
+        <form
+          class="form-inline"
+          hx-post="{{ carte.url_refuser }}"
+          hx-target="#approbations-contenu"
+          hx-swap="outerHTML"
         >
-        <button type="submit" class="btn btn-danger">Refuser</button>
-      </form>
+          <input type="hidden" name="motif" value="déjà champion">
+          <button type="submit" class="btn">Classer</button>
+        </form>
+      {% else %}
+        <form
+          class="form-inline"
+          data-touch-id="true"
+          hx-post="{{ carte.url_promouvoir }}"
+          hx-target="#approbations-contenu"
+          hx-swap="outerHTML"
+        >
+          <input type="hidden" name="champion_attendu" value="{{ carte.champion_actuel_empreinte }}">
+          <button
+            type="submit"
+            class="btn btn-primaire"
+            {% if not carte.peut_promouvoir %}disabled{% endif %}
+          >Promouvoir · Touch ID</button>
+        </form>
 
-      {% if carte.etat == "obsolete" %}
-        <button
-          type="button"
-          class="btn"
-          data-relancer-cartouche="{{ carte.cartouche }}"
-          data-relancer-champion="{{ carte.champion_actuel }}"
-        >Relancer contre le champion actuel</button>
+        <form
+          class="form-inline"
+          hx-post="{{ carte.url_refuser }}"
+          hx-target="#approbations-contenu"
+          hx-swap="outerHTML"
+        >
+          <input
+            type="text"
+            name="motif"
+            value="{% if carte.etat == 'obsolete' %}remplacée{% endif %}"
+            placeholder="Motif (facultatif)"
+            aria-label="Motif du refus"
+            maxlength="500"
+          >
+          <button type="submit" class="btn btn-danger">Refuser</button>
+        </form>
+
+        {% if carte.etat == "obsolete" %}
+          <button
+            type="button"
+            class="btn"
+            data-relancer-cartouche="{{ carte.cartouche }}"
+            data-relancer-champion="{{ carte.champion_actuel }}"
+          >Relancer contre le champion actuel</button>
+        {% endif %}
       {% endif %}
-    {% endif %}
 
-    <button
-      type="button"
-      class="btn"
-      hx-get="/fragments/experiences/{{ carte.id }}/rapport"
-      hx-target="#rapport-{{ carte.id }}"
-      hx-swap="innerHTML"
-    >Rapport</button>
-  </div>
+      <button
+        type="button"
+        class="btn"
+        hx-get="{{ carte.url_rapport }}"
+        hx-target="#{{ carte.rapport_dom_id }}"
+        hx-swap="innerHTML"
+      >Rapport</button>
+    </div>
 
-  <div id="rapport-{{ carte.id }}"></div>
+    <div id="{{ carte.rapport_dom_id }}"></div>
+  {% else %}
+    <div class="msg-avert" role="alert" hx-disable>{{ carte.avertissement_ident }}</div>
+  {% endif %}
 </article>

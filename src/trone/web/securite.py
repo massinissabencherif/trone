@@ -12,7 +12,8 @@ from typing import Any
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from trone.noyau.config import Config
+from trone.noyau.config import ADRESSE_DEFAUT, Config
+from trone.noyau.erreurs import ErreurTrone
 
 CSP_POLITIQUE = (
     "default-src 'self'; "
@@ -114,7 +115,13 @@ class SecuriteMiddleware:
             return
 
         cfg, jeton_csrf, jeton_bearer = self._obtenir_contexte()
-        host_attendu = f"{cfg.adresse}:{cfg.port}"
+        if getattr(cfg, "adresse", None) != ADRESSE_DEFAUT:
+            raise ErreurTrone(
+                "CONFIG_INVALIDE",
+                f"Adresse d'écoute non autorisée en v0 : {getattr(cfg, 'adresse', None)!r} "
+                f"(seule {ADRESSE_DEFAUT!r} est autorisée).",
+            )
+        host_attendu = f"{ADRESSE_DEFAUT}:{cfg.port}"
         origin_attendue = f"http://{host_attendu}"
 
         headers: dict[str, str] = {}

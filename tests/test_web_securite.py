@@ -6,11 +6,14 @@ import hashlib
 import re
 import stat
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from starlette.testclient import TestClient
 
 from tests.conftest import creer_experience
+from trone.noyau.erreurs import ErreurTrone
 
 HTMX_SHA256_ATTENDU = "d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717"
 
@@ -348,3 +351,545 @@ def test_aucun_filtre_safe_dans_les_gabarits_et_empreinte_htmx() -> None:
     for fichier in fichiers:
         contenu = fichier.read_text(encoding="utf-8")
         assert not re.search(r"\|\s*safe\b", contenu), f"Filtre |safe interdit dans {fichier.name}"
+
+
+def test_adresse_non_locale_0_0_0_0_refusee_cli_uvicorn_et_app(
+    env_trone: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trone import __main__ as cli
+    from trone.web.app import _charger_config_effective, creer_app
+
+    cfg = env_trone["cfg"]
+
+    # 1. Fichier config.toml avec 0.0.0.0 -> `trone start` échoue sans lancer uvicorn
+    bad_toml = tmp_path / "bad-0000.toml"
+    bad_toml.write_text('[serveur]\nadresse = "0.0.0.0"\nport = 8766\n', encoding="utf-8")
+    lance = False
+
+    def _faux_demarrer(*_args: Any, **_kwargs: Any) -> int:
+        nonlocal lance
+        lance = True
+        return 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "demarrer_serveur", _faux_demarrer)
+        rc = cli.main(["--config", str(bad_toml), "start"])
+        assert rc == 1
+        assert lance is False
+
+    # 2. Variable d'environnement TRONE_ADRESSE=0.0.0.0 -> refusée par l'app web
+    ok_toml = tmp_path / "ok.toml"
+    ok_toml.write_text('[serveur]\nadresse = "127.0.0.1"\nport = 8766\n', encoding="utf-8")
+    monkeypatch.setenv("TRONE_CONFIG", str(ok_toml))
+    monkeypatch.setenv("TRONE_ADRESSE", "0.0.0.0")
+    with pytest.raises(ErreurTrone) as exc_env:
+        _charger_config_effective()
+    assert exc_env.value.code == "CONFIG_INVALIDE"
+    monkeypatch.delenv("TRONE_ADRESSE", raising=False)
+
+    # 3. Même avec un objet config forgé (adresse=0.0.0.0), _env_serveur, demarrer_serveur et creer_app refusent
+    faux_cfg = SimpleNamespace(
+        adresse="0.0.0.0",
+        port=cfg.port,
+        dossier_trone=cfg.dossier_trone,
+        serveur_pid_chemin=cfg.serveur_pid_chemin,
+        url_base=f"http://0.0.0.0:{cfg.port}",
+    )
+    with pytest.raises(ErreurTrone) as exc_env_srv:
+        cli._env_serveur(faux_cfg)  # type: ignore[arg-type]
+    assert exc_env_srv.value.code == "CONFIG_INVALIDE"
+
+    with pytest.raises(ErreurTrone) as exc_start:
+        cli.demarrer_serveur(faux_cfg, ouvrir_url=None)  # type: ignore[arg-type]
+    assert exc_start.value.code == "CONFIG_INVALIDE"
+
+    with pytest.raises(ErreurTrone) as exc_app:
+        creer_app(faux_cfg)  # type: ignore[arg-type]
+    assert exc_app.value.code == "CONFIG_INVALIDE"
+
+    # 4. Vérifie que le chemin `demarrer_serveur` passe bien 127.0.0.1 à uvicorn et TRONE_ADRESSE
+    capture: dict[str, Any] = {}
+
+    class _FauxProc:
+        pid = 424242
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout: float = 0) -> int:
+            return 0
+
+    def _faux_popen(cmd: list[str], **kwargs: Any) -> _FauxProc:
+        capture["cmd"] = list(cmd)
+        capture["env"] = dict(kwargs.get("env") or {})
+        return _FauxProc()
+
+    monkeypatch.setattr(cli, "statut_serveur", lambda _c: {"en_marche": False, "pid": None, "sante": False, "url": cfg.url_base})
+    monkeypatch.setattr(cli, "_port_occupe", lambda _a, _p: False)
+    monkeypatch.setattr(cli.subprocess, "Popen", _faux_popen)
+    monkeypatch.setattr(cli, "_verifier_sante", lambda _c, **_kw: True)
+    rc_ok = cli.demarrer_serveur(cfg, ouvrir_url=None, delai_demarrage=1.0)
+    assert rc_ok == 0
+    idx_host = capture["cmd"].index("--host")
+    assert capture["cmd"][idx_host + 1] == "127.0.0.1"
+    assert capture["env"]["TRONE_ADRESSE"] == "127.0.0.1"
+
+    # 5. Une requête HTTP avec Host: 0.0.0.0:<port> est refusée par l'app
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        r = client.get("/", headers={"Host": f"0.0.0.0:{cfg.port}"})
+        assert r.status_code == 403
+        assert r.json()["code"] == "HOST_REFUSE"
+
+
+def test_get_et_head_purs_et_marquage_visite_par_post_protege(env_trone: dict[str, Any]) -> None:
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+    origin_ok = f"http://{host}"
+    app = creer_app(cfg)
+
+    with TestClient(app, base_url=cfg.url_base) as client:
+        assert not cfg.etat_chemin.exists()
+
+        # 1. GET / et HEAD / ne créent pas etat.json
+        r_get = client.get("/", headers={"Host": host})
+        assert r_get.status_code == 200
+        assert not cfg.etat_chemin.exists()
+
+        r_head = client.head("/", headers={"Host": host})
+        assert r_head.status_code == 200
+        assert not cfg.etat_chemin.exists()
+
+        csrf = _extraire_csrf(r_get.text)
+        hdrs_get_api = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+
+        # 2. GET /api/brief (même avec ?marquer_visite=1) ne crée jamais etat.json
+        r_brief = client.get("/api/brief", headers=hdrs_get_api)
+        assert r_brief.status_code == 200
+        assert not cfg.etat_chemin.exists()
+
+        r_brief_param = client.get("/api/brief", params={"marquer_visite": "1"}, headers=hdrs_get_api)
+        assert r_brief_param.status_code == 200
+        assert not cfg.etat_chemin.exists()
+
+        # 3. Avec un etat.json existant, GET /, HEAD / et GET /api/brief le laissent strictement inchangé
+        contenu_initial = '{"derniere_visite": "2026-12-01T10:00:00+01:00"}\n'
+        cfg.etat_chemin.parent.mkdir(parents=True, exist_ok=True)
+        cfg.etat_chemin.write_text(contenu_initial, encoding="utf-8")
+
+        assert client.get("/", headers={"Host": host}).status_code == 200
+        assert client.head("/", headers={"Host": host}).status_code == 200
+        assert client.get("/api/brief", headers=hdrs_get_api).status_code == 200
+        assert client.get("/api/brief", params={"marquer_visite": "1"}, headers=hdrs_get_api).status_code == 200
+        assert cfg.etat_chemin.read_text(encoding="utf-8") == contenu_initial
+
+        # 4. POST /api/visite refusé sans Origin, sans Sec-Fetch-Site ou sans CSRF
+        for mauvais_hdrs in (
+            {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf},
+            {"Host": host, "Origin": origin_ok, "X-Trone-CSRF": csrf},
+            {"Host": host, "Origin": origin_ok, "Sec-Fetch-Site": "cross-site", "X-Trone-CSRF": csrf},
+            {"Host": host, "Origin": origin_ok, "Sec-Fetch-Site": "same-origin"},
+        ):
+            r_ko = client.post("/api/visite", headers=mauvais_hdrs)
+            assert r_ko.status_code == 403
+        assert cfg.etat_chemin.read_text(encoding="utf-8") == contenu_initial
+
+        # 5. POST /api/visite avec Origin + Sec-Fetch-Site: same-origin + CSRF met à jour etat.json
+        r_ok = client.post("/api/visite", headers=_headers_nav(cfg, csrf))
+        assert r_ok.status_code == 200
+        corps = r_ok.json()
+        assert corps["version_api"] == 1
+        assert corps["derniere_visite_precedente"] == "2026-12-01T10:00:00+01:00"
+        assert corps["derniere_visite"] != "2026-12-01T10:00:00+01:00"
+        assert cfg.etat_chemin.read_text(encoding="utf-8") != contenu_initial
+
+        # 6. app.js déclenche POST /api/visite avec X-Trone-CSRF à l'ouverture
+        r_js = client.get("/static/app.js", headers={"Host": host})
+        assert r_js.status_code == 200
+        assert "/api/visite" in r_js.text
+        assert "X-Trone-CSRF" in r_js.text
+
+
+def test_identifiants_hostiles_bloques_dans_url_et_selecteurs_htmx(
+    env_trone: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from trone.noyau.approbations import Carte
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+
+    # 1. Cartes d'approbation : 1 valide + 2 hostiles ("../archives/envoyer?x=" et "a,#autre")
+    creer_experience(
+        env_trone["labo"],
+        "exp-valide-1",
+        champion_depot=env_trone["depot_cible"],
+        champion_sha=v1,
+        challenger_depot=env_trone["depot_cible"],
+        challenger_sha=v2,
+    )
+    # Expérience avec identifiant contenant virgule/dièse directement sur disque
+    creer_experience(
+        env_trone["labo"],
+        "a,#autre",
+        champion_depot=env_trone["depot_cible"],
+        champion_sha=v1,
+        challenger_depot=env_trone["depot_cible"],
+        challenger_sha=v2,
+    )
+
+    from trone.noyau import approbations as mod_approb
+
+    vrai_file = mod_approb.file_approbation_avec_avertissements
+
+    def _file_avec_hostile(c: Any) -> tuple[list[Carte], list[str]]:
+        cartes, avs = vrai_file(c)
+        carte_traversee = Carte(
+            id="../archives/envoyer?x=",
+            cartouche="tests-python",
+            etat="a_decider",
+            champion_teste="cible@" + v1[:7],
+            champion_teste_empreinte=v1,
+            champion_actuel="cible@" + v1[:7],
+            champion_actuel_empreinte=v1,
+            challenger="cible@" + v2[:7],
+            challenger_empreinte=v2,
+            cas_gagnes=3,
+            cas_perdus=0,
+            cas_instables=0,
+            explications=["ok"],
+            termine_le="2026-12-18T02:30:00+01:00",
+            tests_du_challenger=False,
+            peut_promouvoir=True,
+        )
+        return [carte_traversee, *cartes], avs
+
+    monkeypatch.setattr(mod_approb, "file_approbation_avec_avertissements", _file_avec_hostile)
+
+    # 2. Ordres sur disque : 1 valide + 2 hostiles dans ordre.json
+    for dossier_nom, ordre_id in (
+        ("ordre-ok-1", "ordre-ok-1"),
+        ("ordre-hostile-1", "../archives/envoyer?x="),
+        ("ordre-hostile-2", "a,#autre"),
+    ):
+        d = cfg.ordres_dossier / dossier_nom
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "ordre.json").write_text(
+            json.dumps(
+                {
+                    "id": ordre_id,
+                    "type": "veille",
+                    "statut": "termine",
+                    "debut": "2026-12-18T02:00:00+01:00",
+                    "fin": "2026-12-18T02:01:00+01:00",
+                    "code_retour": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # 3. Idées dans idees.jsonl : 1 valide + 2 hostiles
+    cfg.idees_chemin.parent.mkdir(parents=True, exist_ok=True)
+    cfg.idees_chemin.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "idee-ok-1", "ts": "2026-12-18T02:00:00+01:00", "texte": "Idée saine", "etat": "nouvelle"}),
+                json.dumps({"id": "../archives/envoyer?x=", "ts": "2026-12-18T02:01:00+01:00", "texte": "Idée traversée", "etat": "nouvelle"}),
+                json.dumps({"id": "a,#autre", "ts": "2026-12-18T02:02:00+01:00", "texte": "Idée sélecteur", "etat": "nouvelle"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        page = client.get("/", headers={"Host": host})
+        assert page.status_code == 200
+        html = page.text
+
+        # Aucun attribut hx-* ne contient un identifiant hostile ni ne peut normaliser vers une autre route
+        for attr, val in re.findall(r'(hx-[a-z-]+)="([^"]*)"', html):
+            assert "../" not in val, f"Traversée dans {attr}={val!r}"
+            assert "a,#autre" not in val, f"Identifiant hostile dans {attr}={val!r}"
+            assert "?x=" not in val, f"Query hostile dans {attr}={val!r}"
+            if attr == "hx-target":
+                # Aucune donnée externe dans un sélecteur CSS
+                assert "exp-valide-1" not in val, f"ID externe dans hx-target : {val!r}"
+                assert "ordre-ok-1" not in val, f"ID externe dans hx-target : {val!r}"
+                assert "," not in val, f"Sélecteur multiple interdit dans hx-target : {val!r}"
+
+        # Les cartes hostiles sont affichées AVEC avertissement et SANS aucun bouton d'action
+        for ident_hostile in ("../archives/envoyer?x=", "a,#autre"):
+            bloc = html.split(f'data-carte-id="{ident_hostile}"', 1)[1].split("</article>", 1)[0]
+            assert "invalide" in bloc.lower()
+            assert "hx-post=" not in bloc
+            assert "hx-get=" not in bloc
+            assert "<button" not in bloc
+
+        # La carte valide possède bien ses actions construites côté serveur et une cible interne générée
+        bloc_ok = html.split('data-carte-id="exp-valide-1"', 1)[1].split("</article>", 1)[0]
+        assert 'hx-post="/actions/approbations/exp-valide-1/promouvoir"' in bloc_ok
+        assert 'hx-post="/actions/approbations/exp-valide-1/refuser"' in bloc_ok
+        assert 'hx-get="/fragments/experiences/exp-valide-1/rapport"' in bloc_ok
+        assert re.search(r'hx-target="#carte-rapport-\d+"', bloc_ok) is not None
+
+        # Les ordres hostiles n'ont pas de bouton Sortie, l'ordre valide a une cible interne générée
+        zone_ordres = html.split('id="ordres-contenu"', 1)[1].split("</section>", 1)[0]
+        blocs_ordres = zone_ordres.split('class="ordre-item" ')[1:]
+        par_ordre_id = {
+            re.search(r'data-ordre-id="([^"]*)"', b).group(1): b  # type: ignore[union-attr]
+            for b in blocs_ordres
+        }
+        assert 'hx-get="/fragments/ordres/ordre-ok-1/sortie"' in par_ordre_id["ordre-ok-1"]
+        assert re.search(r'hx-target="#ordre-sortie-\d+"', par_ordre_id["ordre-ok-1"]) is not None
+        for ident_hostile in ("../archives/envoyer?x=", "a,#autre"):
+            assert "hx-get=" not in par_ordre_id[ident_hostile]
+            assert "<button" not in par_ordre_id[ident_hostile]
+            assert "invalide" in par_ordre_id[ident_hostile].lower()
+
+        # Les idées hostiles n'ont pas de formulaire hx-post
+        assert 'hx-post="/actions/idees/idee-ok-1"' in html
+        assert 'hx-post="/actions/idees/../' not in html
+        assert 'hx-post="/actions/idees/a,#autre"' not in html
+
+
+def test_service_worker_sans_cache_et_page_hors_ligne_durcie(env_trone: dict[str, Any]) -> None:
+    from trone.web.app import creer_app
+    from trone.web.securite import CSP_POLITIQUE
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+    app = creer_app(cfg)
+
+    with TestClient(app, base_url=cfg.url_base) as client:
+        r_sw = client.get("/sw.js", headers={"Host": host})
+        assert r_sw.status_code == 200
+        code_sw = r_sw.text
+
+        # Aucun appel à la Cache API (ni caches.open/match/put/add/addAll ni CacheStorage)
+        for interdit in (
+            r"\bcaches\b",
+            r"\bCacheStorage\b",
+            r"\.open\s*\(",
+            r"\.match\s*\(",
+            r"\.put\s*\(",
+            r"\.add\s*\(",
+            r"\.addAll\s*\(",
+        ):
+            assert not re.search(interdit, code_sw), f"Cache API interdite dans sw.js ({interdit})"
+
+        # Page hors ligne sans style en ligne ni script en ligne
+        assert "<style" not in code_sw.lower()
+        assert "style=" not in code_sw.lower()
+        assert "<script" not in code_sw.lower()
+
+        # En-têtes de sécurité obligatoires dans la réponse synthétique hors ligne
+        assert '"Content-Security-Policy"' in code_sw
+        assert CSP_POLITIQUE in code_sw
+        assert '"X-Content-Type-Options"' in code_sw and '"nosniff"' in code_sw
+        assert '"Referrer-Policy"' in code_sw and '"no-referrer"' in code_sw
+        assert '"Cache-Control"' in code_sw and '"no-store"' in code_sw
+
+
+def test_texte_hostile_echappe_dans_chaque_famille_externe(env_trone: dict[str, Any]) -> None:
+    """Vérifie l'échappement de <script> et hx-post= dans les 6 familles de texte externe."""
+    import json
+    from trone import noyau
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+
+    # 1. Veille hostile
+    _installer_faux_hub_mcp_xss(cfg.hub_mcp)
+
+    # 2. Rapport + 6. Explication de verdict hostiles
+    creer_experience(
+        env_trone["labo"],
+        "exp-hostile-txt",
+        champion_depot=env_trone["depot_cible"],
+        champion_sha=env_trone["sha_v1"],
+        challenger_depot=env_trone["depot_cible"],
+        challenger_sha=env_trone["sha_v2"],
+        rapport_texte='# Rapport\n<script>alert("rep")</script>\n<button hx-post="/api/ordres">rep</button>\n',
+        explications=[
+            '<script>alert("verdict")</script> gain',
+            '<div hx-post="/actions/archives/enregistrer" hx-trigger="load">verdict</div>',
+        ],
+    )
+
+    # 3. Catalogue hostile (fiche JSON dans archives/catalogue)
+    fiche_hostile = cfg.archives / "catalogue" / "outil" / "outil-hostile.json"
+    fiche_hostile.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "forge:outil:outil-hostile",
+                "nom": 'outil-hostile <script>alert("cat")</script>',
+                "type": "outil",
+                "resume": 'Résumé hostile <div hx-post="/api/ordres">cat</div>',
+                "description": "Test XSS catalogue",
+                "usage": "test",
+                "statut": "en-service",
+                "etiquettes": ["hostile-cat"],
+                "ou": {"depot": "mon-outil", "chemin": ".", "commit": "a" * 40},
+                "origine": {"projet": "forge", "date": "2026-12-18", "decision": "test", "sceau": "0" * 12},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 4. Sortie d'ordre hostile
+    ordre_dir = cfg.ordres_dossier / "veille-20261218-030000-hostil"
+    ordre_dir.mkdir(parents=True, exist_ok=True)
+    (ordre_dir / "ordre.json").write_text(
+        json.dumps(
+            {
+                "id": "veille-20261218-030000-hostil",
+                "type": "veille",
+                "statut": "termine",
+                "debut": "2026-12-18T03:00:00+01:00",
+                "fin": "2026-12-18T03:01:00+01:00",
+                "code_retour": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ordre_dir / "sortie.log").write_text(
+        '<script>alert("sortie")</script>\n<form hx-post="/actions/archives/envoyer">sortie</form>\n',
+        encoding="utf-8",
+    )
+
+    # 5. Idée hostile
+    noyau.noter_idee(
+        cfg,
+        '<script>alert("idee")</script> <button hx-post="/api/ordres">idee</button>',
+    )
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        page = client.get("/", headers={"Host": host})
+        assert page.status_code == 200
+        html = page.text
+        csrf = _extraire_csrf(html)
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+
+        # Familles présentes sur la page d'accueil : veille, idée, explication de verdict
+        assert "<script>alert(" not in html
+        assert 'hx-post="/api/ordres"' not in html
+        assert "&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;" in html  # veille
+        assert "&lt;script&gt;alert(&#34;idee&#34;)&lt;/script&gt;" in html or "&lt;script&gt;alert(&quot;idee&quot;)&lt;/script&gt;" in html
+        assert "&lt;script&gt;alert(&#34;verdict&#34;)&lt;/script&gt;" in html or "&lt;script&gt;alert(&quot;verdict&quot;)&lt;/script&gt;" in html
+        assert "&lt;div hx-post=" in html
+        assert "&lt;button hx-post=" in html
+
+        # Famille rapport
+        r_rep = client.get("/fragments/experiences/exp-hostile-txt/rapport", headers=hdrs_frag)
+        assert r_rep.status_code == 200
+        assert "<script>alert(" not in r_rep.text
+        assert 'hx-post="/api/ordres"' not in r_rep.text
+        assert "&lt;script&gt;alert(" in r_rep.text
+        assert "&lt;button hx-post=" in r_rep.text
+
+        # Famille catalogue
+        r_cat = client.get("/fragments/catalogue", params={"q": "hostile-cat"}, headers=hdrs_frag)
+        assert r_cat.status_code == 200
+        assert "outil-hostile" in r_cat.text
+        assert "<script>alert(" not in r_cat.text
+        assert 'hx-post="/api/ordres"' not in r_cat.text
+        assert "&lt;script&gt;alert(" in r_cat.text
+        assert "&lt;div hx-post=" in r_cat.text
+
+        # Famille sortie d'ordre
+        r_sor = client.get("/fragments/ordres/veille-20261218-030000-hostil/sortie", headers=hdrs_frag)
+        assert r_sor.status_code == 200
+        assert "<script>alert(" not in r_sor.text
+        assert 'hx-post="/actions/archives/envoyer"' not in r_sor.text
+        assert "&lt;script&gt;alert(" in r_sor.text
+        assert "&lt;form hx-post=" in r_sor.text
+
+
+def test_double_clic_promouvoir_second_recoit_deja_en_cours(env_trone: dict[str, Any]) -> None:
+    """Deux requêtes Promouvoir concurrentes : la première signe, la seconde reçoit DEJA_EN_COURS."""
+    import threading
+    from trone.noyau.signature import SignataireCleFichier
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+
+    creer_experience(
+        env_trone["labo"],
+        "exp-double-clic",
+        champion_depot=env_trone["depot_cible"],
+        champion_sha=v1,
+        challenger_depot=env_trone["depot_cible"],
+        challenger_sha=v2,
+    )
+
+    signataire_reel = SignataireCleFichier(env_trone["cle_privee"])
+    signataire_entre = threading.Event()
+    liberer_signataire = threading.Event()
+
+    class _SignataireBloquant:
+        def signer(self, donnees: bytes) -> str:
+            signataire_entre.set()
+            assert liberer_signataire.wait(timeout=10.0)
+            return signataire_reel.signer(donnees)
+
+    app = creer_app(cfg, signataire=_SignataireBloquant())
+    with TestClient(app, base_url=cfg.url_base) as client:
+        page = client.get("/", headers={"Host": host})
+        assert page.status_code == 200
+        csrf = _extraire_csrf(page.text)
+        hdrs_nav = _headers_nav(cfg, csrf)
+
+        resultat_premier: dict[str, Any] = {}
+
+        def _lancer_premier() -> None:
+            resp = client.post(
+                "/api/approbations/exp-double-clic/promouvoir",
+                json={"champion_attendu": v1},
+                headers=hdrs_nav,
+            )
+            resultat_premier["status"] = resp.status_code
+            resultat_premier["json"] = resp.json()
+
+        t1 = threading.Thread(target=_lancer_premier, daemon=True)
+        t1.start()
+        assert signataire_entre.wait(timeout=5.0), "La première promotion n'a pas atteint le signataire."
+
+        try:
+            # Second clic concurrent sur l'API JSON -> 409 DEJA_EN_COURS
+            r_second_api = client.post(
+                "/api/approbations/exp-double-clic/promouvoir",
+                json={"champion_attendu": v1},
+                headers=hdrs_nav,
+            )
+            assert r_second_api.status_code == 409
+            assert r_second_api.json()["code"] == "DEJA_EN_COURS"
+
+            # Second clic concurrent sur le bouton htmx -> message [DEJA_EN_COURS]
+            r_second_html = client.post(
+                "/actions/approbations/exp-double-clic/promouvoir",
+                data={"champion_attendu": v1},
+                headers=hdrs_nav,
+            )
+            assert r_second_html.status_code == 200
+            assert "DEJA_EN_COURS" in r_second_html.text
+        finally:
+            liberer_signataire.set()
+            t1.join(timeout=10.0)
+
+        assert resultat_premier.get("status") == 200
+        assert resultat_premier["json"]["champion"]["empreinte"] == v2

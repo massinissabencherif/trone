@@ -68,20 +68,34 @@ def _trier_forge_en_tete(projets: list[Any]) -> list[Any]:
     return sorted(projets, key=lambda p: 0 if _est_forge(p) else 1)
 
 
-def _compter_blocages(projets: list[Any]) -> int:
-    total = 0
-    for p in projets:
-        if not isinstance(p, dict):
+def blocages_projet(projet: Any) -> int:
+    """Extrait le nombre entier de blocages d'un projet (clé prioritaire : 'blocages')."""
+    if not isinstance(projet, dict):
+        return 0
+    for cle in ("blocages", "bloque", "bloques"):
+        if cle not in projet:
             continue
-        for cle in ("bloque", "bloques", "blocages"):
-            val = p.get(cle)
-            if isinstance(val, int) and not isinstance(val, bool):
-                total += max(0, val)
-                break
-            if isinstance(val, list):
-                total += len(val)
-                break
-    return total
+        val = projet.get(cle)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return max(0, val)
+        if isinstance(val, list):
+            return len(val)
+    return 0
+
+
+def prochaine_etape_projet(projet: Any) -> str:
+    """Extrait la prochaine étape lisible d'un projet (clé prioritaire : 'prochaine_etape')."""
+    if not isinstance(projet, dict):
+        return ""
+    for cle in ("prochaine_etape", "prochaine"):
+        val = projet.get(cle)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _compter_blocages(projets: list[Any]) -> int:
+    return sum(blocages_projet(p) for p in projets)
 
 
 def _filtrer_livre(livre: Any) -> dict[str, Any] | None:

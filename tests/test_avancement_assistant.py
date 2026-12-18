@@ -167,3 +167,63 @@ def donnees_tableau(cfg, maintenant=None):
     # Seconde visite : derniere_visite_precedente est renseignée
     res2 = brief(cfg)
     assert res2["derniere_visite_precedente"] is not None
+
+
+def test_avancement_cles_realistes_prochaine_etape_et_somme_blocages(
+    env_trone: dict[str, Any],
+) -> None:
+    from trone.noyau.avancement import blocages_projet, prochaine_etape_projet
+
+    cfg = env_trone["cfg"]
+    _installer_faux_hub_mcp(
+        cfg.hub_mcp,
+        code_tableau="""
+def donnees_tableau(cfg, maintenant=None):
+    return {
+        "mis_a_jour": "2026-12-18T03:55:00+01:00",
+        "attentes": [],
+        "livre": {"jour_eur": "0,00 €", "mois_eur": "0,50 €", "plafond_eur": "10,00 €", "pourcentage": 5, "refus_mois": 0, "coupe": False},
+        "projets": [
+            {
+                "nom": "veille-ia",
+                "phase": "Production",
+                "etapes_faites": 6,
+                "etapes_total": 6,
+                "statut": "actif",
+                "prochaine_etape": "Surveiller les sources",
+                "blocages": 0,
+            },
+            {
+                "nom": "Forge",
+                "phase": "Construction",
+                "etapes_faites": 6,
+                "etapes_total": 13,
+                "statut": "en_cours",
+                "prochaine_etape": "Livrer Trône v0",
+                "blocages": 2,
+            },
+            {
+                "nom": "archives",
+                "phase": "Production",
+                "etapes_faites": 8,
+                "etapes_total": 8,
+                "statut": "en_cours",
+                "prochaine_etape": "Tester la rotation de clé",
+                "blocages": 1,
+            },
+        ],
+        "veille": None,
+        "delegations": [],
+    }
+""",
+    )
+    res = avancement(cfg)
+    assert res["disponible"] is True
+    assert res["nb_blocages"] == 3
+    assert [blocages_projet(p) for p in res["projets"]] == [2, 0, 1]
+    assert sum(blocages_projet(p) for p in res["projets"]) == res["nb_blocages"]
+    assert [prochaine_etape_projet(p) for p in res["projets"]] == [
+        "Livrer Trône v0",
+        "Surveiller les sources",
+        "Tester la rotation de clé",
+    ]

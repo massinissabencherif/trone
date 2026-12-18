@@ -29,7 +29,8 @@
         {% for p in avancement.projets %}
           {% set faites = p.etapes_faites if p.etapes_faites is defined else (p.faites if p.faites is defined else 0) %}
           {% set total = p.etapes_total if p.etapes_total is defined else (p.total if p.total is defined else 0) %}
-          {% set bloque = p.bloque if p.bloque is defined else (p.bloques if p.bloques is defined else 0) %}
+          {% set bloque = p | blocages_projet %}
+          {% set prochaine = p | prochaine_etape_projet %}
           <tr>
             <td class="projet-nom">{{ p.nom or p.id or "—" }}</td>
             <td>
@@ -46,7 +47,7 @@
                 <span class="carte-meta">—</span>
               {% endif %}
             </td>
-            <td>{{ p.prochaine or "—" }}</td>
+            <td>{{ prochaine or "—" }}</td>
             <td>
               {% if bloque %}
                 <span class="stat-perte">{{ bloque }}</span>

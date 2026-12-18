@@ -323,3 +323,91 @@ principal = {cfg.principal!r}
     finally:
         if cfg.serveur_pid_chemin.is_file():
             cli.arreter_serveur(cfg)
+
+
+def test_avancement_prochaine_etape_et_blocages_realistes_coherents(
+    env_trone: dict[str, Any],
+) -> None:
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+
+    # Installe un hub_mcp.tableau réaliste avec les clés exactes de production
+    pkg = cfg.hub_mcp / "src" / "hub_mcp"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "tableau.py").write_text(
+        '''
+def donnees_tableau(cfg, maintenant=None):
+    return {
+        "mis_a_jour": "2026-12-18T03:50:00+01:00",
+        "attentes": [{"quoi": "Relire le Trône", "pourquoi": "Étape 5 bis"}],
+        "livre": {"jour_eur": "0,10 €", "mois_eur": "1,40 €", "plafond_eur": "10,00 €", "pourcentage": 14, "refus_mois": 0, "coupe": False},
+        "projets": [
+            {
+                "nom": "veille-ia",
+                "phase": "Exploitation",
+                "etapes_faites": 5,
+                "etapes_total": 6,
+                "statut": "en_cours",
+                "prochaine_etape": "Filtrer les doublons RSS",
+                "blocages": 0,
+            },
+            {
+                "nom": "Forge",
+                "phase": "Construction",
+                "etapes_faites": 6,
+                "etapes_total": 13,
+                "statut": "en_cours",
+                "prochaine_etape": "Brancher Touch ID sur le Trône v0",
+                "blocages": 2,
+            },
+            {
+                "nom": "archives",
+                "phase": "Production",
+                "etapes_faites": 8,
+                "etapes_total": 8,
+                "statut": "bloque",
+                "prochaine_etape": "Vérifier l'ancrage mensuel",
+                "blocages": 1,
+            },
+        ],
+        "veille": {"trouvailles_jour": 1, "items": [{"titre": "Note technique", "source": "blog"}]},
+        "delegations": [],
+    }
+''',
+        encoding="utf-8",
+    )
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        page = client.get("/", headers={"Host": host})
+        assert page.status_code == 200
+        html = page.text
+
+        # En-tête : somme exacte des entiers `blocages` (2 + 0 + 1 = 3)
+        assert "Blocages (3)" in html
+
+        # Colonne « Prochaine étape » renseignée depuis `prochaine_etape` (et non « — »)
+        assert "Brancher Touch ID sur le Trône v0" in html
+        assert "Filtrer les doublons RSS" in html
+        assert "Vérifier l&#39;ancrage mensuel" in html
+
+        # Tableau cohérent ligne par ligne avec les entiers `blocages` (Forge=2, veille-ia=0, archives=1)
+        tableau_html = html.split('<table class="table-projets"', 1)[1].split("</table>", 1)[0]
+        lignes = re.findall(r"<tr>(.*?)</tr>", tableau_html, flags=re.S)[1:]
+        assert len(lignes) == 3
+
+        blocages_par_projet: dict[str, int] = {}
+        for ligne in lignes:
+            colonnes = re.findall(r"<td[^>]*>(.*?)</td>", ligne, flags=re.S)
+            assert len(colonnes) == 4
+            nom = re.sub(r"<[^>]+>", "", colonnes[0]).strip()
+            prochaine = re.sub(r"<[^>]+>", "", colonnes[2]).strip()
+            blocage_txt = re.sub(r"<[^>]+>", "", colonnes[3]).strip()
+            assert prochaine != "—", f"Prochaine étape vide pour {nom}"
+            blocages_par_projet[nom] = int(blocage_txt)
+
+        assert blocages_par_projet == {"Forge": 2, "veille-ia": 0, "archives": 1}
+        assert sum(blocages_par_projet.values()) == 3

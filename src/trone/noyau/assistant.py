@@ -152,6 +152,17 @@ def _ecrire_derniere_visite(cfg: Config, horodatage: str) -> None:
     ecrire_json_atomique(cfg.etat_chemin, donnees)
 
 
+def marquer_visite(cfg: Config, *, maintenant: str | None = None) -> dict[str, Any]:
+    """Enregistre l'horodatage de la visite courante dans etat.json."""
+    horodatage = maintenant or maintenant_iso()
+    precedente = _lire_derniere_visite(cfg)
+    _ecrire_derniere_visite(cfg, horodatage)
+    return {
+        "derniere_visite": horodatage,
+        "derniere_visite_precedente": precedente,
+    }
+
+
 def _extraire_trouvailles_veille(veille: dict[str, Any] | None) -> int | None:
     if not isinstance(veille, dict):
         return None

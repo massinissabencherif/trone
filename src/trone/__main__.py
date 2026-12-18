@@ -19,8 +19,19 @@ from pathlib import Path
 from typing import Any
 
 from trone.noyau._outils import ecrire_json_atomique
-from trone.noyau.config import Config, charger_config
+from trone.noyau.config import ADRESSE_DEFAUT, Config, charger_config
 from trone.noyau.erreurs import ErreurTrone
+
+
+def _exiger_adresse_locale(cfg: Config) -> str:
+    adresse = getattr(cfg, "adresse", None)
+    if not isinstance(adresse, str) or adresse != ADRESSE_DEFAUT:
+        raise ErreurTrone(
+            "CONFIG_INVALIDE",
+            f"Adresse d'écoute non autorisée en v0 : {adresse!r} "
+            f"(seule {ADRESSE_DEFAUT!r} est autorisée).",
+        )
+    return ADRESSE_DEFAUT
 
 
 def _pid_vivant(pid: int) -> bool:
@@ -74,10 +85,11 @@ def _verifier_sante(
     timeout: float = 0.5,
 ) -> bool:
     """Exige une réponse JSON /api/sante identifiant explicitement cette instance du Trône."""
-    url = f"{cfg.url_base}/api/sante"
+    adresse = _exiger_adresse_locale(cfg)
+    url = f"http://{adresse}:{cfg.port}/api/sante"
     req = urllib.request.Request(
         url,
-        headers={"Host": f"{cfg.adresse}:{cfg.port}"},
+        headers={"Host": f"{adresse}:{cfg.port}"},
         method="GET",
     )
     try:
@@ -136,8 +148,9 @@ def _env_serveur(
     instance: str | None = None,
 ) -> dict[str, str]:
     """Prépare l'environnement du sous-processus uvicorn (config, port, instance, PYTHONPATH)."""
+    adresse = _exiger_adresse_locale(cfg)
     env = os.environ.copy()
-    env["TRONE_ADRESSE"] = cfg.adresse
+    env["TRONE_ADRESSE"] = adresse
     env["TRONE_PORT"] = str(cfg.port)
     if instance is not None:
         env["TRONE_INSTANCE"] = instance
@@ -167,6 +180,7 @@ def demarrer_serveur(
     config_chemin: Path | None = None,
 ) -> int:
     """Démarre uvicorn en arrière-plan, attend /api/sante, puis ouvre Chrome."""
+    adresse = _exiger_adresse_locale(cfg)
     # Récupère les ordres interrompus si le module ordres est disponible
     try:
         from trone.noyau.ordres import recuperer_ordres_interrompus
@@ -187,9 +201,9 @@ def demarrer_serveur(
         _supprimer_pid(cfg)
 
     # Refuse si le port est déjà occupé par un autre service
-    if _port_occupe(cfg.adresse, cfg.port):
+    if _port_occupe(adresse, cfg.port):
         print(
-            f"Erreur : le port {cfg.port} sur {cfg.adresse} est déjà utilisé par un autre processus.",
+            f"Erreur : le port {cfg.port} sur {adresse} est déjà utilisé par un autre processus.",
             file=sys.stderr,
         )
         return 1
@@ -205,7 +219,7 @@ def demarrer_serveur(
             "uvicorn",
             "trone.web.app:app",
             "--host",
-            cfg.adresse,
+            adresse,
             "--port",
             str(cfg.port),
         ]

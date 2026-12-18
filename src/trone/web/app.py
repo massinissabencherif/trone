@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -24,7 +25,8 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from trone import noyau
-from trone.noyau.config import Config, charger_config
+from trone.noyau.avancement import blocages_projet, prochaine_etape_projet
+from trone.noyau.config import ADRESSE_DEFAUT, Config, charger_config
 from trone.noyau.erreurs import ErreurTrone
 
 from .icones import generer_icone_png
@@ -170,6 +172,8 @@ def _construire_env_jinja() -> Environment:
     env.filters["libelle_statut_ordre"] = _libelle_statut_ordre
     env.filters["libelle_type_ordre"] = _libelle_type_ordre
     env.filters["libelle_etat_idee"] = _libelle_etat_idee
+    env.filters["blocages_projet"] = blocages_projet
+    env.filters["prochaine_etape_projet"] = prochaine_etape_projet
     return env
 
 
@@ -188,33 +192,125 @@ def _grouper_cartes(cartes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return groupes
 
 
+def _verifier_adresse_locale(cfg: Config) -> None:
+    adresse = getattr(cfg, "adresse", None)
+    if not isinstance(adresse, str) or adresse != ADRESSE_DEFAUT:
+        raise ErreurTrone(
+            "CONFIG_INVALIDE",
+            f"Adresse d'écoute non autorisée en v0 : {adresse!r} "
+            f"(seule {ADRESSE_DEFAUT!r} est autorisée).",
+        )
+
+
 def _charger_config_effective() -> Config:
     cfg = charger_config()
     adresse_env = os.environ.get("TRONE_ADRESSE", "").strip()
+    if adresse_env and adresse_env != ADRESSE_DEFAUT:
+        raise ErreurTrone(
+            "CONFIG_INVALIDE",
+            f"TRONE_ADRESSE non autorisée en v0 : {adresse_env!r} "
+            f"(seule {ADRESSE_DEFAUT!r} est autorisée).",
+        )
     port_env = os.environ.get("TRONE_PORT", "").strip()
-    if adresse_env or port_env:
-        modifs: dict[str, Any] = {}
-        if adresse_env:
-            modifs["adresse"] = adresse_env
-        if port_env:
-            try:
-                port_val = int(port_env)
-            except ValueError as exc:
-                raise ErreurTrone("CONFIG_INVALIDE", f"TRONE_PORT invalide : {port_env!r}") from exc
-            modifs["port"] = port_val
-        cfg = replace(cfg, **modifs)
+    if port_env:
+        try:
+            port_val = int(port_env)
+        except ValueError as exc:
+            raise ErreurTrone("CONFIG_INVALIDE", f"TRONE_PORT invalide : {port_env!r}") from exc
+        cfg = replace(cfg, adresse=ADRESSE_DEFAUT, port=port_val)
+    _verifier_adresse_locale(cfg)
     return cfg
 
 
+_RE_IDENT_STRICT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def est_ident_strict(valeur: Any) -> bool:
+    """Valide qu'un identifiant externe peut figurer sans danger dans une URL d'action."""
+    return (
+        isinstance(valeur, str)
+        and bool(_RE_IDENT_STRICT.fullmatch(valeur))
+        and ".." not in valeur
+    )
+
+
+def _preparer_cartes_affichage(cartes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    preparees: list[dict[str, Any]] = []
+    for idx, carte in enumerate(cartes, start=1):
+        item = dict(carte)
+        ident = item.get("id")
+        valide = est_ident_strict(ident)
+        item["ident_valide"] = valide
+        item["dom_id"] = f"carte-{idx}"
+        item["rapport_dom_id"] = f"carte-rapport-{idx}"
+        if valide:
+            ident_s = str(ident)
+            item["url_promouvoir"] = f"/actions/approbations/{ident_s}/promouvoir"
+            item["url_refuser"] = f"/actions/approbations/{ident_s}/refuser"
+            item["url_rapport"] = f"/fragments/experiences/{ident_s}/rapport"
+            item["avertissement_ident"] = None
+        else:
+            item["url_promouvoir"] = None
+            item["url_refuser"] = None
+            item["url_rapport"] = None
+            item["avertissement_ident"] = (
+                f"Identifiant d'expérience invalide ({ident!r}) : actions désactivées."
+            )
+        preparees.append(item)
+    return preparees
+
+
+def _preparer_ordres_affichage(ordres_liste: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    prepares: list[dict[str, Any]] = []
+    for idx, ordre_item in enumerate(ordres_liste, start=1):
+        item = dict(ordre_item)
+        ident = item.get("id")
+        valide = est_ident_strict(ident)
+        item["ident_valide"] = valide
+        item["dom_id"] = f"ordre-{idx}"
+        item["sortie_dom_id"] = f"ordre-sortie-{idx}"
+        if valide:
+            item["url_sortie"] = f"/fragments/ordres/{ident}/sortie"
+            item["avertissement_ident"] = None
+        else:
+            item["url_sortie"] = None
+            item["avertissement_ident"] = (
+                f"Identifiant d'ordre invalide ({ident!r}) : consultation de la sortie désactivée."
+            )
+        prepares.append(item)
+    return prepares
+
+
+def _preparer_idees_affichage(idees_liste: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    preparees: list[dict[str, Any]] = []
+    for idx, idee_item in enumerate(idees_liste, start=1):
+        item = dict(idee_item)
+        ident = item.get("id")
+        valide = est_ident_strict(ident)
+        item["ident_valide"] = valide
+        item["dom_id"] = f"idee-{idx}"
+        if valide:
+            item["url_changer"] = f"/actions/idees/{ident}"
+            item["avertissement_ident"] = None
+        else:
+            item["url_changer"] = None
+            item["avertissement_ident"] = (
+                f"Identifiant d'idée invalide ({ident!r}) : actions désactivées."
+            )
+        preparees.append(item)
+    return preparees
+
+
 def _construire_compteur_approbations(cartes: list[dict[str, Any]]) -> dict[str, Any]:
+    cartes_preparees = _preparer_cartes_affichage(cartes)
     par_cartouche: dict[str, int] = {}
-    for carte in cartes:
+    for carte in cartes_preparees:
         c = str(carte.get("cartouche") or "")
         par_cartouche[c] = par_cartouche.get(c, 0) + 1
     return {
-        "cartes": cartes,
-        "groupes": _grouper_cartes(cartes),
-        "total": len(cartes),
+        "cartes": cartes_preparees,
+        "groupes": _grouper_cartes(cartes_preparees),
+        "total": len(cartes_preparees),
         "par_cartouche": par_cartouche,
         "nb_cartouches": len(par_cartouche),
     }
@@ -272,6 +368,8 @@ def creer_app(
     instance: str | None = None,
 ) -> Starlette:
     """Construit l'application Starlette du Trône de la Forge."""
+    if cfg is not None:
+        _verifier_adresse_locale(cfg)
     env_jinja = _construire_env_jinja()
 
     jeton_instance = (
@@ -330,11 +428,15 @@ def creer_app(
         donnees = await anyio.to_thread.run_sync(noyau.etat, c)
         return JSONResponse(donnees)
 
-    async def api_brief(request: Request) -> JSONResponse:
+    async def api_brief(_request: Request) -> JSONResponse:
         c = obtenir_cfg()
-        marquer = request.query_params.get("marquer_visite", "1") != "0"
-        donnees = await anyio.to_thread.run_sync(lambda: noyau.brief(c, marquer_visite=marquer))
+        donnees = await anyio.to_thread.run_sync(lambda: noyau.brief(c, marquer_visite=False))
         return JSONResponse({"version_api": noyau.VERSION_API, **donnees})
+
+    async def api_visite(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        res = await anyio.to_thread.run_sync(noyau.marquer_visite, c)
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
 
     async def api_approbations(_request: Request) -> JSONResponse:
         c = obtenir_cfg()
@@ -472,11 +574,10 @@ def creer_app(
         c = obtenir_cfg()
 
         def _charger_accueil() -> dict[str, Any]:
-            # Marque derniere_visite uniquement à l'ouverture de page
-            br = noyau.brief(c, marquer_visite=True)
+            # GET / est strictement pur : la dernière visite est marquée via POST /api/visite
             st = noyau.etat(c)
             opts = noyau.options_ordres(c)
-            return {"brief": br, "etat": st, "options_ordres": opts}
+            return {"brief": st["brief"], "etat": st, "options_ordres": opts}
 
         donnees = await anyio.to_thread.run_sync(_charger_accueil)
         st = donnees["etat"]
@@ -488,11 +589,11 @@ def creer_app(
                 "csrf_token": etat_interne["jeton_csrf"],
                 "hx_headers_json": json.dumps({"X-Trone-CSRF": etat_interne["jeton_csrf"]}),
                 "brief": donnees["brief"],
-                "idees": st["idees"],
+                "idees": _preparer_idees_affichage(st["idees"]),
                 "approbations": approb,
                 "avancement": av,
                 "veille_affichage": _normaliser_veille_affichage(av.get("veille")),
-                "ordres": st["ordres"],
+                "ordres": _preparer_ordres_affichage(st["ordres"]),
                 "options_ordres": donnees["options_ordres"],
                 "archives": st["archives"],
                 "avertissements": st["avertissements"],
@@ -514,7 +615,7 @@ def creer_app(
     async def fragment_idees(_request: Request) -> HTMLResponse:
         c = obtenir_cfg()
         liste = await anyio.to_thread.run_sync(noyau.idees, c)
-        return rendre("_idees.html", {"idees": liste})
+        return rendre("_idees.html", {"idees": _preparer_idees_affichage(liste)})
 
     async def fragment_approbations(_request: Request) -> HTMLResponse:
         c = obtenir_cfg()
@@ -555,7 +656,7 @@ def creer_app(
     async def fragment_ordres(_request: Request) -> HTMLResponse:
         c = obtenir_cfg()
         liste = await anyio.to_thread.run_sync(noyau.ordres, c)
-        return rendre("_ordres.html", {"ordres": liste})
+        return rendre("_ordres.html", {"ordres": _preparer_ordres_affichage(liste)})
 
     async def fragment_sortie_ordre(request: Request) -> HTMLResponse:
         c = obtenir_cfg()
@@ -593,7 +694,12 @@ def creer_app(
         liste = await anyio.to_thread.run_sync(noyau.idees, c)
         return rendre(
             "_idees.html",
-            {"idees": liste, "message_ok": message_ok, "message_erreur": message_erreur, "deplier": True},
+            {
+                "idees": _preparer_idees_affichage(liste),
+                "message_ok": message_ok,
+                "message_erreur": message_erreur,
+                "deplier": True,
+            },
         )
 
     async def action_changer_idee(request: Request) -> HTMLResponse:
@@ -609,7 +715,11 @@ def creer_app(
         liste = await anyio.to_thread.run_sync(noyau.idees, c)
         return rendre(
             "_idees.html",
-            {"idees": liste, "message_erreur": message_erreur, "deplier": True},
+            {
+                "idees": _preparer_idees_affichage(liste),
+                "message_erreur": message_erreur,
+                "deplier": True,
+            },
         )
 
     async def action_promouvoir(request: Request) -> HTMLResponse:
@@ -699,7 +809,11 @@ def creer_app(
         liste = await anyio.to_thread.run_sync(noyau.ordres, c)
         return rendre(
             "_ordres.html",
-            {"ordres": liste, "message_ok": message_ok, "message_erreur": message_erreur},
+            {
+                "ordres": _preparer_ordres_affichage(liste),
+                "message_ok": message_ok,
+                "message_erreur": message_erreur,
+            },
         )
 
     async def action_archives_enregistrer(_request: Request) -> HTMLResponse:
@@ -784,6 +898,7 @@ def creer_app(
         Route("/api/sante", api_sante, methods=["GET"]),
         Route("/api/etat", api_etat, methods=["GET"]),
         Route("/api/brief", api_brief, methods=["GET"]),
+        Route("/api/visite", api_visite, methods=["POST"]),
         Route("/api/approbations", api_approbations, methods=["GET"]),
         Route("/api/approbations/{ident:str}/promouvoir", api_promouvoir, methods=["POST"]),
         Route("/api/approbations/{ident:str}/refuser", api_refuser, methods=["POST"]),

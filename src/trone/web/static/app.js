@@ -18,6 +18,18 @@
     });
   }
 
+  // Marquage de la dernière visite par POST protégé (GET / reste strictement pur)
+  const metaCsrf = document.querySelector('meta[name="trone-csrf"]');
+  if (metaCsrf && metaCsrf.content) {
+    fetch("/api/visite", {
+      method: "POST",
+      headers: { "X-Trone-CSRF": metaCsrf.content },
+      credentials: "same-origin",
+    }).catch(() => {
+      // Ignoré silencieusement si la page se ferme ou si le serveur s'arrête
+    });
+  }
+
   // ── Bandeau d'attente Touch ID (jusqu'à 60 s) ───────────────────────────────
   const bandeauTouchId = document.getElementById("bandeau-touch-id");
 
