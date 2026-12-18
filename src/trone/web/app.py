@@ -430,6 +430,11 @@ def creer_app(
         donnees = await anyio.to_thread.run_sync(noyau.etat, c)
         return JSONResponse(donnees)
 
+    async def api_vue(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        donnees = await anyio.to_thread.run_sync(noyau.vue, c)
+        return JSONResponse(donnees)
+
     async def api_brief(_request: Request) -> JSONResponse:
         c = obtenir_cfg()
         donnees = await anyio.to_thread.run_sync(lambda: noyau.brief(c, marquer_visite=False))
@@ -579,33 +584,21 @@ def creer_app(
 
     async def page_accueil(_request: Request) -> HTMLResponse:
         c = obtenir_cfg()
-
-        def _charger_accueil() -> dict[str, Any]:
-            # GET / est strictement pur : la dernière visite est marquée via POST /api/visite
-            st = noyau.etat(c)
-            opts = noyau.options_ordres(c)
-            return {"brief": st["brief"], "etat": st, "options_ordres": opts}
-
-        donnees = await anyio.to_thread.run_sync(_charger_accueil)
-        st = donnees["etat"]
-        approb = _construire_compteur_approbations(st["approbations"]["cartes"])
-        av = st["avancement"]
+        # GET / est strictement pur : la dernière visite est marquée via POST /api/visite
+        donnees_vue = await anyio.to_thread.run_sync(noyau.vue, c)
         return rendre(
             "index.html",
             {
                 "csrf_token": etat_interne["jeton_csrf"],
                 "hx_headers_json": json.dumps({"X-Trone-CSRF": etat_interne["jeton_csrf"]}),
-                "brief": donnees["brief"],
-                "idees": _preparer_idees_affichage(st["idees"]),
-                "approbations": approb,
-                "avancement": av,
-                "veille_affichage": _normaliser_veille_affichage(av.get("veille")),
-                "ordres": _preparer_ordres_affichage(st["ordres"]),
-                "options_ordres": donnees["options_ordres"],
-                "archives": st["archives"],
-                "avertissements": st["avertissements"],
-                "catalogue_resultats": [],
-                "catalogue_q": "",
+                "vue": donnees_vue,
+                "libelles_etat": {
+                    "pret": "prête",
+                    "travaille": "au travail",
+                    "attend": "attend ta décision",
+                    "erreur": "en erreur",
+                    "a-venir": "à venir",
+                },
             },
         )
 
@@ -944,6 +937,7 @@ def creer_app(
         # API JSON v1
         Route("/api/sante", api_sante, methods=["GET"]),
         Route("/api/etat", api_etat, methods=["GET"]),
+        Route("/api/vue", api_vue, methods=["GET"]),
         Route("/api/brief", api_brief, methods=["GET"]),
         Route("/api/visite", api_visite, methods=["POST"]),
         Route("/api/approbations", api_approbations, methods=["GET"]),

@@ -306,27 +306,37 @@ def test_echappement_xss_et_hx_post_sur_veille_et_rapport(env_trone: dict[str, A
         assert page.status_code == 200
         html = page.text
 
-        # Le titre de veille avec <script> et hx-post est affiché ÉCHAPPÉ
-        assert "&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;" in html
+        # Le titre de veille avec <script> et hx-post est affiché ÉCHAPPÉ dans le fragment avancement
+        csrf = _extraire_csrf(html)
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+        av_frag = client.get("/fragments/avancement", headers=hdrs_frag)
+        assert av_frag.status_code == 200
+        assert "&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;" in av_frag.text
+        assert "<script>alert(" not in av_frag.text
+        assert 'hx-post="/api/ordres"' not in av_frag.text
+        assert "&lt;div hx-post=" in av_frag.text
+
+        # Aucun script ni style en ligne dans la page d'accueil
         assert "<script>alert(" not in html
         assert 'hx-post="/api/ordres"' not in html
-        assert "&lt;div hx-post=" in html
-
-        # Aucun script en ligne dans la page
         scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", html, flags=re.S | re.I)
         for contenu in scripts:
             assert contenu.strip() == "", f"Script en ligne interdit détecté : {contenu!r}"
+        assert "<style" not in html.lower()
+        assert not re.search(r'\sstyle\s*=', html, flags=re.I)
+
+        # Le JS client n'injecte jamais de HTML brut (ni innerHTML ni insertAdjacentHTML)
+        r_js = client.get("/static/app.js", headers={"Host": host})
+        assert r_js.status_code == 200
+        for interdit in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            assert interdit not in r_js.text, f"{interdit} interdit dans app.js"
 
         # Configuration htmx sécurisée présente
         assert '"allowEval":false' in html or '"allowEval": false' in html
         assert '"selfRequestsOnly":true' in html or '"selfRequestsOnly": true' in html
 
         # Rapport affiché en texte brut échappé dans un <pre>
-        csrf = _extraire_csrf(html)
-        rep = client.get(
-            "/fragments/experiences/exp-xss-1/rapport",
-            headers={"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf},
-        )
+        rep = client.get("/fragments/experiences/exp-xss-1/rapport", headers=hdrs_frag)
         assert rep.status_code == 200
         assert "<pre" in rep.text
         assert "&lt;script&gt;alert(" in rep.text
@@ -613,37 +623,56 @@ def test_identifiants_hostiles_bloques_dans_url_et_selecteurs_htmx(
     with TestClient(app, base_url=cfg.url_base) as client:
         page = client.get("/", headers={"Host": host})
         assert page.status_code == 200
-        html = page.text
+        csrf = _extraire_csrf(page.text)
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
 
-        # Aucun attribut hx-* ne contient un identifiant hostile ni ne peut normaliser vers une autre route
-        for attr, val in re.findall(r'(hx-[a-z-]+)="([^"]*)"', html):
+        # 1. API /api/vue : aucun identifiant hostile ne reçoit d'URL d'action ni de geste
+        r_vue = client.get("/api/vue", headers=hdrs_frag)
+        assert r_vue.status_code == 200
+        vue_data = r_vue.json()
+
+        items_banc = {it.get("id"): it for it in vue_data["stations"]["banc"]["items"]}
+        for ident_hostile in ("../archives/envoyer?x=", "a,#autre"):
+            assert items_banc[ident_hostile]["geste"] is None
+            assert items_banc[ident_hostile]["gestes"] == []
+            assert items_banc[ident_hostile]["meta"]["ident_valide"] is False
+        assert items_banc["exp-valide-1"]["geste"]["url"] == "/api/approbations/exp-valide-1/promouvoir"
+
+        items_atelier = {it.get("id"): it for it in vue_data["stations"]["atelier"]["items"]}
+        for ident_hostile in ("../archives/envoyer?x=", "a,#autre"):
+            assert items_atelier[ident_hostile]["geste"] is None
+            assert items_atelier[ident_hostile]["gestes"] == []
+        assert items_atelier["idee-ok-1"]["geste"]["url"] == "/api/idees/idee-ok-1"
+
+        # 2. Fragments HTML htmx : mêmes garanties strictes
+        html_approb = client.get("/fragments/approbations", headers=hdrs_frag).text
+        html_ordres = client.get("/fragments/ordres", headers=hdrs_frag).text
+        html_idees = client.get("/fragments/idees", headers=hdrs_frag).text
+        html_total = html_approb + "\n" + html_ordres + "\n" + html_idees
+
+        for attr, val in re.findall(r'(hx-[a-z-]+)="([^"]*)"', html_total):
             assert "../" not in val, f"Traversée dans {attr}={val!r}"
             assert "a,#autre" not in val, f"Identifiant hostile dans {attr}={val!r}"
             assert "?x=" not in val, f"Query hostile dans {attr}={val!r}"
             if attr == "hx-target":
-                # Aucune donnée externe dans un sélecteur CSS
                 assert "exp-valide-1" not in val, f"ID externe dans hx-target : {val!r}"
                 assert "ordre-ok-1" not in val, f"ID externe dans hx-target : {val!r}"
                 assert "," not in val, f"Sélecteur multiple interdit dans hx-target : {val!r}"
 
-        # Les cartes hostiles sont affichées AVEC avertissement et SANS aucun bouton d'action
         for ident_hostile in ("../archives/envoyer?x=", "a,#autre"):
-            bloc = html.split(f'data-carte-id="{ident_hostile}"', 1)[1].split("</article>", 1)[0]
+            bloc = html_approb.split(f'data-carte-id="{ident_hostile}"', 1)[1].split("</article>", 1)[0]
             assert "invalide" in bloc.lower()
             assert "hx-post=" not in bloc
             assert "hx-get=" not in bloc
             assert "<button" not in bloc
 
-        # La carte valide possède bien ses actions construites côté serveur et une cible interne générée
-        bloc_ok = html.split('data-carte-id="exp-valide-1"', 1)[1].split("</article>", 1)[0]
+        bloc_ok = html_approb.split('data-carte-id="exp-valide-1"', 1)[1].split("</article>", 1)[0]
         assert 'hx-post="/actions/approbations/exp-valide-1/promouvoir"' in bloc_ok
         assert 'hx-post="/actions/approbations/exp-valide-1/refuser"' in bloc_ok
         assert 'hx-get="/fragments/experiences/exp-valide-1/rapport"' in bloc_ok
         assert re.search(r'hx-target="#carte-rapport-\d+"', bloc_ok) is not None
 
-        # Les ordres hostiles n'ont pas de bouton Sortie, l'ordre valide a une cible interne générée
-        zone_ordres = html.split('id="ordres-contenu"', 1)[1].split("</section>", 1)[0]
-        blocs_ordres = zone_ordres.split('class="ordre-item" ')[1:]
+        blocs_ordres = html_ordres.split('class="ordre-item" ')[1:]
         par_ordre_id = {
             re.search(r'data-ordre-id="([^"]*)"', b).group(1): b  # type: ignore[union-attr]
             for b in blocs_ordres
@@ -655,10 +684,9 @@ def test_identifiants_hostiles_bloques_dans_url_et_selecteurs_htmx(
             assert "<button" not in par_ordre_id[ident_hostile]
             assert "invalide" in par_ordre_id[ident_hostile].lower()
 
-        # Les idées hostiles n'ont pas de formulaire hx-post
-        assert 'hx-post="/actions/idees/idee-ok-1"' in html
-        assert 'hx-post="/actions/idees/../' not in html
-        assert 'hx-post="/actions/idees/a,#autre"' not in html
+        assert 'hx-post="/actions/idees/idee-ok-1"' in html_idees
+        assert 'hx-post="/actions/idees/../' not in html_idees
+        assert 'hx-post="/actions/idees/a,#autre"' not in html_idees
 
 
 def test_service_worker_sans_cache_et_page_hors_ligne_durcie(env_trone: dict[str, Any]) -> None:
@@ -783,14 +811,28 @@ def test_texte_hostile_echappe_dans_chaque_famille_externe(env_trone: dict[str, 
         csrf = _extraire_csrf(html)
         hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
 
-        # Familles présentes sur la page d'accueil : veille, idée, explication de verdict
+        # Accueil : aucun script ni attribut hx-post injecté
         assert "<script>alert(" not in html
         assert 'hx-post="/api/ordres"' not in html
-        assert "&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;" in html  # veille
-        assert "&lt;script&gt;alert(&#34;idee&#34;)&lt;/script&gt;" in html or "&lt;script&gt;alert(&quot;idee&quot;)&lt;/script&gt;" in html
-        assert "&lt;script&gt;alert(&#34;verdict&#34;)&lt;/script&gt;" in html or "&lt;script&gt;alert(&quot;verdict&quot;)&lt;/script&gt;" in html
-        assert "&lt;div hx-post=" in html
-        assert "&lt;button hx-post=" in html
+
+        # Familles veille, idée, explication de verdict (fragments échappés)
+        r_av = client.get("/fragments/avancement", headers=hdrs_frag)
+        assert r_av.status_code == 200
+        assert "<script>alert(" not in r_av.text
+        assert "&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;" in r_av.text
+        assert "&lt;div hx-post=" in r_av.text
+
+        r_id = client.get("/fragments/idees", headers=hdrs_frag)
+        assert r_id.status_code == 200
+        assert "<script>alert(" not in r_id.text
+        assert "&lt;script&gt;alert(&#34;idee&#34;)&lt;/script&gt;" in r_id.text or "&lt;script&gt;alert(&quot;idee&quot;)&lt;/script&gt;" in r_id.text
+        assert "&lt;button hx-post=" in r_id.text
+
+        r_ap = client.get("/fragments/approbations", headers=hdrs_frag)
+        assert r_ap.status_code == 200
+        assert "<script>alert(" not in r_ap.text
+        assert "&lt;script&gt;alert(&#34;verdict&#34;)&lt;/script&gt;" in r_ap.text or "&lt;script&gt;alert(&quot;verdict&quot;)&lt;/script&gt;" in r_ap.text
+        assert "&lt;div hx-post=" in r_ap.text
 
         # Famille rapport
         r_rep = client.get("/fragments/experiences/exp-hostile-txt/rapport", headers=hdrs_frag)

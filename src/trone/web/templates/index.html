@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" data-matiere="ambre">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Trône de la Forge</title>
-  <meta name="theme-color" content="#2c5a85">
+  <meta name="theme-color" content="#15181d">
   <meta name="trone-csrf" content="{{ csrf_token }}">
   <meta name="htmx-config" content='{"allowEval":false,"selfRequestsOnly":true,"includeIndicatorStyles":false}'>
   <link rel="manifest" href="/manifest.webmanifest">
@@ -14,116 +14,105 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body hx-headers="{{ hx_headers_json }}">
-  <main class="page">
-    <header class="entete">
-      <div class="entete-titre">
-        <h1>Trône de la Forge</h1>
-      </div>
-      <div class="entete-meta">
-        <span>{{ brief.maintenant | date_courte }}</span>
-        {% if avancement.livre and not avancement.livre.indisponible and avancement.livre.mois_eur is not none %}
-          <span class="livre-pill">
-            Livre {{ avancement.livre.mois_eur }}{% if avancement.livre.plafond_eur %} / {{ avancement.livre.plafond_eur }}{% endif %}
-          </span>
-        {% else %}
-          <span class="livre-pill">Livre indisponible</span>
-        {% endif %}
-        <button id="btn-notifications" type="button" class="btn btn-petit">Activer les notifications</button>
-      </div>
-    </header>
-
-    {% if avertissements %}
-      <aside class="bandeau-avertissements" role="status" hx-disable>
-        <strong>Avertissements</strong>
-        <ul>
-          {% for msg in avertissements %}
-            <li>{{ msg }}</li>
-          {% endfor %}
-        </ul>
-      </aside>
-    {% endif %}
-
-    <div id="bandeau-touch-id" class="touch-id-overlay" role="alert" aria-live="assertive" hidden>
-      <span>Pose ton doigt sur Touch ID… (délai jusqu'à 60 s)</span>
+<div class="cadre">
+  <header class="haut">
+    <div><b>Trône</b>&ensp;<span id="horloge">{{ vue.horloge }}</span></div>
+    <div class="groupe">
+      <span class="optionnel" id="livre">{{ vue.livre }}</span>
+      <button class="touche optionnel" id="btn-notifications" type="button">Activer les notifications</button>
+      <button class="touche" id="ouvrir-palette" type="button" aria-label="Ouvrir la palette de commandes">⌘K</button>
     </div>
+  </header>
 
-    <section id="zone-brief" class="zone" aria-label="Brief">
-      {% include "_brief.html" %}
+  <main class="scene" id="scene">
+    <svg class="anneau" id="anneau" aria-hidden="true"></svg>
+    <section class="centre" id="centre" aria-live="polite" hx-disable>
+      <p class="phrase" id="phrase">
+        {%- for seg in vue.arbitre.segments -%}
+          {%- if not loop.first %} {% endif -%}
+          <button
+            type="button"
+            class="porte{% if seg.type == 'blocage' %} alerte{% endif %}"
+            data-segment-index="{{ loop.index0 }}"
+            data-station="{{ seg.station }}"
+            aria-expanded="false"
+            aria-controls="apercu"
+          >{{ seg.texte }}</button>{{ seg.suite }}
+        {%- endfor -%}
+      </p>
+      <ul class="apercu" id="apercu" hidden></ul>
+      <p class="ensuite" id="ensuite">{{ vue.arbitre.ensuite }}</p>
+      <p class="avertissements-ligne" id="avertissements" role="status"{% if not vue.avertissements %} hidden{% endif %}>
+        {%- if vue.avertissements %}{{ vue.avertissements | join(' · ') }}{% endif -%}
+      </p>
     </section>
 
-    <section id="zone-idees" class="zone" aria-label="Boîte à idées">
-      <div class="zone-titre">
-        <h2>Boîte à idées</h2>
-      </div>
-      <form
-        id="form-idee"
-        class="form-idee"
-        hx-post="/actions/idees"
-        hx-target="#idees-contenu"
-        hx-swap="outerHTML"
-      >
-        <input
-          id="champ-idee"
-          type="text"
-          name="texte"
-          maxlength="2000"
-          placeholder="Une idée ? (Entrée pour noter)"
-          aria-label="Une idée ?"
-          required
-        >
-        <button type="submit" class="btn">Noter</button>
-      </form>
-      {% include "_idees.html" %}
-    </section>
-
-    <section id="zone-approbations" class="zone" aria-label="À approuver">
-      {% include "_approbations.html" %}
-    </section>
-
-    <section id="zone-avancement" class="zone" aria-label="Avancement">
-      {% include "_avancement.html" %}
-    </section>
-
-    <section
-      id="zone-ordres"
-      class="zone"
-      aria-label="Ordres"
-      hx-get="/fragments/zone-ordres"
-      hx-trigger="trone-decision from:body"
-      hx-swap="innerHTML"
-    >
-      {% include "_zone_ordres.html" %}
-    </section>
-
-    <section id="zone-catalogue" class="zone" aria-label="Catalogue">
-      <div class="zone-titre">
-        <h2>④ Catalogue</h2>
-      </div>
-      <form
-        class="form-catalogue"
-        hx-get="/fragments/catalogue"
-        hx-target="#catalogue-resultats"
-        hx-swap="outerHTML"
-      >
-        <input
-          type="search"
-          name="q"
-          value="{{ catalogue_q }}"
-          placeholder="Rechercher dans le catalogue des Archives…"
-          aria-label="Rechercher dans le catalogue"
-          hx-get="/fragments/catalogue"
-          hx-trigger="input changed delay:300ms, search"
-          hx-target="#catalogue-resultats"
-          hx-swap="outerHTML"
-        >
-        <button type="submit" class="btn">Rechercher</button>
-      </form>
-      {% include "_catalogue.html" %}
-    </section>
-
-    <section id="zone-archives" class="zone" aria-label="Archives">
-      {% include "_archives.html" %}
-    </section>
+    <nav class="stations" id="stations" aria-label="Stations de la Forge" hx-disable>
+      {% for sid in vue.ordre_stations %}
+        {% set st = vue.stations[sid] %}
+        {% set compteur = st.erreur or st.attend or st.travaille or 0 %}
+        <div class="station" data-id="{{ sid }}" data-etat="{{ st.etat }}">
+          <button
+            type="button"
+            aria-label="{{ st.nom }}, {{ libelles_etat[st.etat] }}{% if compteur %}, {{ compteur }}{% endif %} : {{ st.ligne }}"
+            aria-keyshortcuts="{{ loop.index }}"
+          >
+            <svg class="glyphe" viewBox="0 0 14 14" aria-hidden="true">
+              {% if st.etat == 'pret' %}
+                <circle cx="7" cy="7" r="5" fill="var(--pret)"/>
+              {% elif st.etat == 'travaille' %}
+                <circle cx="7" cy="7" r="5.25" fill="none" stroke="var(--accent)" stroke-width="1.5"/>
+                <circle cx="7" cy="7" r="2.2" fill="var(--accent)"/>
+              {% elif st.etat == 'attend' %}
+                <circle cx="7" cy="7" r="5.25" fill="none" stroke="var(--accent)" stroke-width="2"/>
+              {% elif st.etat == 'erreur' %}
+                <path d="M7 1.5 L12.8 12 H1.2 Z" fill="none" stroke="var(--alerte)" stroke-width="1.6"/>
+              {% else %}
+                <circle cx="7" cy="7" r="5" fill="none" stroke="var(--faible)" stroke-width="1" stroke-dasharray="2 2"/>
+              {% endif %}
+            </svg>
+            <span class="nom">{{ st.nom }}{% if compteur %}<span class="compteur{% if st.erreur %} alerte{% endif %}">{{ compteur }}</span>{% endif %}</span>
+            <span class="ligne">{{ st.ligne }}</span>
+          </button>
+        </div>
+      {% endfor %}
+    </nav>
   </main>
+
+  <footer class="rail" aria-label="Activité" hx-disable>
+    <ol id="rail">
+      {% for ev in vue.rail %}
+        <li class="{{ ev.classe }}">
+          <button type="button" data-station="{{ ev.station or '' }}"{% if ev.classe == 'maintenant' %} aria-current="time"{% endif %}>
+            <span class="h">{{ ev.quand }}</span>
+            <span class="q">{{ ev.quoi }}</span>
+          </button>
+        </li>
+      {% endfor %}
+    </ol>
+  </footer>
+</div>
+
+<dialog class="palette" id="palette" aria-label="Palette de commandes" hx-disable>
+  <input
+    id="recherche"
+    role="combobox"
+    aria-expanded="true"
+    aria-controls="resultats"
+    aria-autocomplete="list"
+    aria-label="Chercher une action ou un objet"
+    placeholder="Que veux-tu faire ?"
+    autocomplete="off"
+  >
+  <ul id="resultats" role="listbox"></ul>
+  <div class="feuille" id="feuille" hidden></div>
+  <div class="palette-panneau" id="palette-panneau" hidden></div>
+</dialog>
+
+<div class="avis" id="avis" role="status"></div>
+<div id="bandeau-touch-id" class="touch-id-overlay" role="alert" aria-live="assertive" hidden>
+  <span>Pose ton doigt sur Touch ID… (délai jusqu'à 60 s)</span>
+</div>
+<p id="indice-fort" hidden>Geste fort : maintenir 350 ms pour confirmer, puis Touch ID.</p>
 </body>
 </html>

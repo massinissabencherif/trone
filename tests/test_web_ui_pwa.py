@@ -103,51 +103,42 @@ def test_page_unique_ordre_sections_cartes_etats_et_actions_htmx(
         resp = client.get("/", headers={"Host": host})
         assert resp.status_code == 200
         html = resp.text
-
-        # Ordre exact des sections (section 2)
-        marqueurs = [
-            'id="zone-brief"',
-            'id="zone-idees"',
-            'id="zone-approbations"',
-            'id="zone-avancement"',
-            'id="zone-ordres"',
-            'id="zone-catalogue"',
-            'id="zone-archives"',
-        ]
-        positions = [html.index(m) for m in marqueurs]
-        assert positions == sorted(positions), f"Ordre des sections incorrect : {positions}"
-
-        # Éléments clés présents
-        assert "Trône de la Forge" in html
-        assert "every 10s" in html
-        assert "Pose ton doigt sur Touch ID" in html
-        assert "Activer les notifications" in html
-        assert "3 cartes (1 cartouche)" in html
-        assert "exp-recente" in html
-        assert "exp-obsolete" in html
-        assert "exp-ancienne" in html
-        # Bandeau tests_du_challenger sur exp-recente
-        assert "tests du challenger" in html.lower() or "proviennent du challenger" in html.lower()
-        # Plus anciennes sur la même cartouche repliées dans <details>
-        assert "plus ancienne" in html.lower()
-        # Motif pré-rempli "remplacée" sur la carte obsolète
-        assert 'value="remplacée"' in html
-        # Bouton Promouvoir désactivé sur la carte obsolète
-        bloc_obsolete = html.split('data-carte-id="exp-obsolete"', 1)[1].split("</article>", 1)[0]
-        assert "disabled" in bloc_obsolete
-        # Bouton Promouvoir activé sur la carte à décider
-        bloc_recente = html.split('data-carte-id="exp-recente"', 1)[1].split("</article>", 1)[0]
-        assert "Promouvoir · Touch ID" in bloc_recente
-        assert "disabled" not in bloc_recente
-        # Carte déjà champion : seul Classer est proposé
-        bloc_deja = html.split('data-carte-id="exp-ancienne"', 1)[1].split("</article>", 1)[0]
-        assert "Classer" in bloc_deja
-        assert "Promouvoir · Touch ID" not in bloc_deja
-        # Formulaire de promotion envoie champion_attendu
-        assert f'name="champion_attendu" value="{v2}"' in html
-
         csrf = _extraire_csrf(html)
         hdrs_nav = _headers_nav(cfg, csrf)
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+
+        # Page d'accueil v0.2 : en-tête, anneau, phrase-instrument avec portes, 7 stations, rail, palette
+        assert "Trône de la Forge" in html
+        assert 'id="anneau"' in html
+        assert 'id="phrase"' in html
+        assert 'class="porte' in html
+        assert 'id="rail"' in html
+        assert 'id="palette"' in html
+        assert "Pose ton doigt sur Touch ID" in html
+        assert "Activer les notifications" in html
+        for sid in ("longue-vue", "atelier", "marteau", "enclume", "banc", "archives", "arsenal"):
+            assert f'data-id="{sid}"' in html
+
+        # Fragment approbations (toujours fonctionnel) : 3 cartes, états et formulaires
+        r_app_frag = client.get("/fragments/approbations", headers=hdrs_frag)
+        assert r_app_frag.status_code == 200
+        app_html = r_app_frag.text
+        assert "3 cartes (1 cartouche)" in app_html
+        assert "exp-recente" in app_html
+        assert "exp-obsolete" in app_html
+        assert "exp-ancienne" in app_html
+        assert "tests du challenger" in app_html.lower() or "proviennent du challenger" in app_html.lower()
+        assert "plus ancienne" in app_html.lower()
+        assert 'value="remplacée"' in app_html
+        bloc_obsolete = app_html.split('data-carte-id="exp-obsolete"', 1)[1].split("</article>", 1)[0]
+        assert "disabled" in bloc_obsolete
+        bloc_recente = app_html.split('data-carte-id="exp-recente"', 1)[1].split("</article>", 1)[0]
+        assert "Promouvoir · Touch ID" in bloc_recente
+        assert "disabled" not in bloc_recente
+        bloc_deja = app_html.split('data-carte-id="exp-ancienne"', 1)[1].split("</article>", 1)[0]
+        assert "Classer" in bloc_deja
+        assert "Promouvoir · Touch ID" not in bloc_deja
+        assert f'name="champion_attendu" value="{v2}"' in app_html
 
         # Action htmx : noter une idée puis la retenir
         r_idee = client.post("/actions/idees", data={"texte": "Nouvelle idée web"}, headers=hdrs_nav)
@@ -384,7 +375,16 @@ def donnees_tableau(cfg, maintenant=None):
     with TestClient(app, base_url=cfg.url_base) as client:
         page = client.get("/", headers={"Host": host})
         assert page.status_code == 200
-        html = page.text
+        csrf = _extraire_csrf(page.text)
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+
+        # L'arbitre sur / remonte le blocage de Forge
+        assert "Forge" in page.text
+
+        # Le fragment avancement reste cohérent ligne par ligne
+        frag = client.get("/fragments/avancement", headers=hdrs_frag)
+        assert frag.status_code == 200
+        html = frag.text
 
         # En-tête : somme exacte des entiers `blocages` (2 + 0 + 1 = 3)
         assert "Blocages (3)" in html
@@ -430,21 +430,23 @@ def test_enregistrer_touch_id_bandeau_et_erreur_expire(
         csrf = _extraire_csrf(html)
         hdrs_nav = _headers_nav(cfg, csrf)
 
-        # Le formulaire [Enregistrer · Touch ID] porte bien data-touch-id="true"
-        bloc_archives = html.split('id="archives-contenu"', 1)[1].split("</section>", 1)[0]
-        assert 'data-touch-id="true"' in bloc_archives
-        assert 'hx-post="/actions/archives/enregistrer"' in bloc_archives
-        assert "Enregistrer · Touch ID" in bloc_archives
+        # Bandeau Touch ID présent sur / et fragment archives porte data-touch-id="true"
         assert 'id="bandeau-touch-id"' in html
         assert "Pose ton doigt sur Touch ID" in html
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+        r_arch_frag = client.get("/fragments/archives", headers=hdrs_frag)
+        assert r_arch_frag.status_code == 200
+        assert 'data-touch-id="true"' in r_arch_frag.text
+        assert 'hx-post="/actions/archives/enregistrer"' in r_arch_frag.text
+        assert "Enregistrer · Touch ID" in r_arch_frag.text
 
-        # CSS bandeau fixe (toujours visible même en bas de page) et pause polling pendant Touch ID
+        # CSS bandeau fixe (toujours visible) et pause polling pendant Touch ID
         css = client.get("/static/style.css", headers={"Host": host}).text
         bloc_overlay = css.split(".touch-id-overlay", 1)[1].split("}", 1)[0]
         assert "position: fixed" in bloc_overlay
 
         js = client.get("/static/app.js", headers={"Host": host}).text
-        assert "htmx:sendAbort" in js or "requetesTouchIdEnCours" in js
+        assert "requetesTouchIdEnCours" in js
 
         # Simulation d'expiration Touch ID sur enregistrer
         def _faux_enregistrer(_cfg: Any) -> Any:
@@ -504,12 +506,10 @@ def test_zone_ordres_rafraichie_apres_decision_promouvoir_refuser_classer(
         hdrs_nav = _headers_nav(cfg, csrf)
         hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
 
-        # La zone ③ écoute trone-decision from:body pour recharger son contenu
-        assert 'hx-trigger="trone-decision from:body"' in html
-        assert 'hx-get="/fragments/zone-ordres"' in html
-
-        # Avant promotion : aucun champion pré-rempli
-        champ_match = re.search(r'id="ordre-banc-champion"[^>]*value="([^"]*)"', html)
+        # Avant promotion : aucun champion pré-rempli dans le fragment zone-ordres et dans /api/vue
+        r_zone_avant = client.get("/fragments/zone-ordres", headers=hdrs_frag)
+        assert r_zone_avant.status_code == 200
+        champ_match = re.search(r'id="ordre-banc-champion"[^>]*value="([^"]*)"', r_zone_avant.text)
         assert champ_match is not None and champ_match.group(1) == ""
 
         # Promouvoir déclenche trone-decision (et trone-maj-archives)
@@ -523,11 +523,16 @@ def test_zone_ordres_rafraichie_apres_decision_promouvoir_refuser_classer(
         assert "trone-decision" in hx_trig
         assert "trone-maj-archives" in hx_trig
 
-        # Le fragment zone-ordres rechargé reflète le nouveau champion pré-rempli
+        # Le fragment zone-ordres et /api/vue reflètent le nouveau champion pré-rempli
         r_zone = client.get("/fragments/zone-ordres", headers=hdrs_frag)
         assert r_zone.status_code == 200
         assert f'value="{depot}@{v2}"' in r_zone.text
         assert f'data-champion="{depot}@{v2}"' in r_zone.text
+
+        r_vue_apres = client.get("/api/vue", headers=hdrs_frag)
+        assert r_vue_apres.status_code == 200
+        cart0 = r_vue_apres.json()["options_ordres"]["cartouches"][0]
+        assert cart0["champion_actuel"]["variante"] == f"{depot}@{v2}"
 
         # Refuser déclenche également trone-decision
         r_ref = client.post(
@@ -555,12 +560,17 @@ def test_formulaire_banc_challenger_par_defaut_ou_choisir_obligatoire(
     app = creer_app(cfg)
 
     with TestClient(app, base_url=cfg.url_base) as client:
+        page0 = client.get("/", headers={"Host": host})
+        csrf = _extraire_csrf(page0.text)
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+
         # 1. Sans champion : option vide "— choisir —" sélectionnée (jamais aaa-premier)
-        html0 = client.get("/", headers={"Host": host}).text
+        html0 = client.get("/fragments/zone-ordres", headers=hdrs_frag).text
         select0 = html0.split('id="ordre-banc-challenger"', 1)[1].split("</select>", 1)[0]
         assert "— choisir —" in select0
         assert re.search(r'<option\s+value=""\s+selected>', select0) is not None
         assert 'value="aaa-premier" selected' not in select0
+        assert client.get("/api/vue", headers=hdrs_frag).json()["options_ordres"]["cartouches"][0]["challenger_defaut"] is None
 
         # 2. Avec champion sur veille-ia : veille-ia sélectionné par défaut
         cfg.champions_dossier.mkdir(parents=True, exist_ok=True)
@@ -568,18 +578,19 @@ def test_formulaire_banc_challenger_par_defaut_ou_choisir_obligatoire(
             f'variante = "{env_trone["depot_cible"]}@{env_trone["sha_v2"]}"\ndefini_le = "2026-12-18T00:00:00+01:00"\n',
             encoding="utf-8",
         )
-        html1 = client.get("/", headers={"Host": host}).text
+        html1 = client.get("/fragments/zone-ordres", headers=hdrs_frag).text
         select1 = html1.split('id="ordre-banc-challenger"', 1)[1].split("</select>", 1)[0]
         assert re.search(r'<option\s+value="veille-ia"\s+selected>', select1) is not None
         assert 'value="aaa-premier" selected' not in select1
         assert 'data-challenger-defaut="veille-ia"' in html1
+        assert client.get("/api/vue", headers=hdrs_frag).json()["options_ordres"]["cartouches"][0]["challenger_defaut"] == "veille-ia"
 
         # 3. Avec champion hors dépôts connus : "— choisir —" sélectionné
         (cfg.champions_dossier / "tests-python.toml").write_text(
             f'variante = "{inconnu_depot}@{sha_inconnu}"\ndefini_le = "2026-12-18T00:00:00+01:00"\n',
             encoding="utf-8",
         )
-        html2 = client.get("/", headers={"Host": host}).text
+        html2 = client.get("/fragments/zone-ordres", headers=hdrs_frag).text
         select2 = html2.split('id="ordre-banc-challenger"', 1)[1].split("</select>", 1)[0]
         assert re.search(r'<option\s+value=""\s+selected>', select2) is not None
 
@@ -631,13 +642,22 @@ def test_cartes_deja_champion_message_explicatif_et_tout_classer(
     with TestClient(app, base_url=cfg.url_base) as client:
         page = client.get("/", headers={"Host": host})
         assert page.status_code == 200
-        html = page.text
-        csrf = _extraire_csrf(html)
+        csrf = _extraire_csrf(page.text)
         hdrs_nav = _headers_nav(cfg, csrf)
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
 
-        assert "Rien à décider : ce challenger est déjà le champion." in html
-        assert "Tout classer" in html
-        assert 'hx-post="/actions/approbations/classer-deja-champions"' in html
+        # /api/vue expose le message explicatif et le geste station "Tout classer"
+        vue_data = client.get("/api/vue", headers=hdrs_frag).json()
+        banc_st = vue_data["stations"]["banc"]
+        assert banc_st["geste"] is not None
+        assert banc_st["geste"]["action"] == "classer_deja_champions"
+        assert any("déjà champion" in it["detail"] for it in banc_st["items"])
+
+        # Fragment approbations
+        html_app = client.get("/fragments/approbations", headers=hdrs_frag).text
+        assert "Rien à décider : ce challenger est déjà le champion." in html_app
+        assert "Tout classer" in html_app
+        assert 'hx-post="/actions/approbations/classer-deja-champions"' in html_app
 
         r_tout = client.post("/actions/approbations/classer-deja-champions", headers=hdrs_nav)
         assert r_tout.status_code == 200
@@ -683,8 +703,12 @@ def donnees_tableau(cfg, maintenant=None):
 
     app = creer_app(cfg)
     with TestClient(app, base_url=cfg.url_base) as client:
-        html = client.get("/", headers={"Host": host}).text
-        zone_av = html.split('id="avancement-contenu"', 1)[1].split("</section>", 1)[0]
+        page = client.get("/", headers={"Host": host})
+        assert page.status_code == 200
+        csrf = _extraire_csrf(page.text)
+        hdrs_frag = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+
+        zone_av = client.get("/fragments/avancement", headers=hdrs_frag).text
         assert "**" not in zone_av
         assert "__" not in zone_av
         assert "`" not in zone_av
@@ -692,5 +716,10 @@ def donnees_tableau(cfg, maintenant=None):
         assert "<script>alert(" not in zone_av
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in zone_av
         assert "&lt;script&gt;alert(2)&lt;/script&gt;" in zone_av
+
+        # Et dans /api/vue : les titres de la veille sont nettoyés sans markdown brut
+        vue_data = client.get("/api/vue", headers=hdrs_frag).json()
+        titres_lv = [it["quoi"] for it in vue_data["stations"]["longue-vue"]["items"]]
+        assert titres_lv == ["Titre code"]
 
 
