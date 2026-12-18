@@ -1,0 +1,131 @@
+"""Lecture résiliente des expériences et champions du Banc."""
+
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+from pathlib import Path
+from typing import Any
+
+from banc.erreurs import ErreurBanc
+from banc.experiences import rapport as banc_rapport
+from banc.variantes import Variante, empreinte as banc_empreinte
+
+from ._outils import libelle_variante, valider_ident
+from .config import Config
+from .erreurs import ErreurTrone
+
+_RE_SHA40 = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _charger_dossier_experience(dossier: Path) -> dict[str, Any]:
+    fichier_exp = dossier / "experience.json"
+    if not fichier_exp.is_file():
+        raise ValueError("experience.json absent")
+    meta = json.loads(fichier_exp.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError("experience.json n'est pas un objet JSON")
+
+    verdict: dict[str, Any] = {}
+    fichier_verdict = dossier / "verdict.json"
+    if fichier_verdict.is_file():
+        brut_verdict = json.loads(fichier_verdict.read_text(encoding="utf-8"))
+        if not isinstance(brut_verdict, dict):
+            raise ValueError("verdict.json n'est pas un objet JSON")
+        verdict = brut_verdict
+
+    resultat = dict(meta)
+    resultat.setdefault("id", dossier.name)
+    resultat["verdict"] = verdict
+    resultat["decision"] = verdict.get("decision")
+    resultat["dossier"] = str(dossier)
+    return resultat
+
+
+def lister_experiences(cfg: Config) -> tuple[list[dict[str, Any]], list[str]]:
+    """Lit les expériences du Banc de façon résiliente (fichiers et dossiers cachés ignorés)."""
+    racine = cfg.experiences_dossier
+    if not racine.is_dir():
+        return [], []
+
+    experiences: list[dict[str, Any]] = []
+    avertissements: list[str] = []
+
+    for entree in sorted(racine.iterdir(), key=lambda p: p.name, reverse=True):
+        if entree.name.startswith(".") or not entree.is_dir():
+            continue
+        try:
+            experiences.append(_charger_dossier_experience(entree))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            avertissements.append(f"Expérience corrompue ignorée ({entree.name}) : {exc}")
+
+    experiences.sort(
+        key=lambda e: (str(e.get("termine_le") or e.get("cree_le") or ""), str(e.get("id") or "")),
+        reverse=True,
+    )
+    return experiences, avertissements
+
+
+def lire_experience(cfg: Config, ident: str) -> dict[str, Any]:
+    """Lit une expérience précise par identifiant, avec contrôle strict du nom."""
+    ident = valider_ident(ident, nom_objet="identifiant d'expérience")
+    dossier = cfg.experiences_dossier / ident
+    if not dossier.is_dir():
+        raise ErreurTrone("EXPERIENCE_INTROUVABLE", f"Expérience introuvable : {ident}")
+    try:
+        return _charger_dossier_experience(dossier)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ErreurTrone(
+            "EXPERIENCE_INVALIDE",
+            f"Traces invalides pour l'expérience {ident} : {exc}",
+        ) from exc
+
+
+def rapport(cfg: Config, ident: str) -> str:
+    """Retourne le rapport Markdown brut d'une expérience."""
+    ident = valider_ident(ident, nom_objet="identifiant d'expérience")
+    try:
+        return banc_rapport(ident, labo=cfg.labo)
+    except ErreurBanc as exc:
+        raise ErreurTrone("EXPERIENCE_INTROUVABLE", str(exc)) from exc
+
+
+def _resoudre_empreinte_variante(variante: str) -> str:
+    chemin_str, sep, ref = variante.rpartition("@")
+    if not sep:
+        return ""
+    if _RE_SHA40.fullmatch(ref):
+        return ref
+    try:
+        sha = banc_empreinte(Variante(Path(chemin_str), ref))
+        if sha:
+            return sha
+    except Exception:
+        pass
+    return ref
+
+
+def champion_actuel(cfg: Config, cartouche: str) -> dict[str, Any] | None:
+    """Lit ~/.labo-ia/banc/champions/<cartouche>.toml et résout son empreinte complète."""
+    cartouche = valider_ident(cartouche, nom_objet="nom de cartouche")
+    fichier = cfg.champions_dossier / f"{cartouche}.toml"
+    if not fichier.is_file():
+        return None
+    try:
+        with fichier.open("rb") as flux:
+            data = tomllib.load(flux)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    variante = data.get("variante")
+    if not isinstance(variante, str) or not variante.strip():
+        return None
+    sha = _resoudre_empreinte_variante(variante)
+    return {
+        "cartouche": cartouche,
+        "variante": variante,
+        "empreinte": sha,
+        "libelle": libelle_variante(variante, sha),
+        "defini_le": str(data.get("defini_le") or ""),
+        "experience": str(data.get("experience") or ""),
+    }
