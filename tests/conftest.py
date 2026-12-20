@@ -249,6 +249,7 @@ def env_trone(tmp_path: Path, cle_ed25519: tuple[Path, str, str]) -> dict[str, A
         archives=archives,
         depot_banc=depot_banc,
         hub_mcp=hub_mcp,
+        atelier=tmp_path / "atelier" / "src",
         adresse="127.0.0.1",
         port=8766,
         cle_publique=cle_publique,

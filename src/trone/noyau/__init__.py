@@ -15,19 +15,29 @@ _EXPORTS_PARESSEUX: dict[str, tuple[str, str]] = {
     "Signataire": ("trone.noyau.signature", "Signataire"),
     "SignataireCleFichier": ("trone.noyau.signature", "SignataireCleFichier"),
     "SignataireForge": ("trone.noyau.signature", "SignataireForge"),
+    "abandonner": ("trone.noyau.commandes", "abandonner"),
+    "accepter": ("trone.noyau.commandes", "accepter"),
     "arbitre": ("trone.noyau.vue", "arbitre"),
+    "atelier_disponible": ("trone.noyau.commandes", "atelier_disponible"),
     "avancement": ("trone.noyau.avancement", "avancement"),
     "brief": ("trone.noyau.assistant", "brief"),
     "changer_idee": ("trone.noyau.assistant", "changer_idee"),
     "chercher": ("trone.noyau.catalogue", "chercher"),
     "classer_deja_champions": ("trone.noyau.approbations", "classer_deja_champions"),
+    "commande": ("trone.noyau.commandes", "commande"),
+    "commander": ("trone.noyau.commandes", "commander"),
+    "commandes": ("trone.noyau.commandes", "commandes"),
+    "corriger_spec": ("trone.noyau.commandes", "corriger_spec"),
+    "depots_atelier": ("trone.noyau.commandes", "depots_atelier"),
     "enregistrer": ("trone.noyau.archives", "enregistrer"),
     "envoyer": ("trone.noyau.archives", "envoyer"),
     "etat_archives": ("trone.noyau.archives", "etat_archives"),
     "flux": ("trone.noyau.vue", "flux"),
     "idees": ("trone.noyau.assistant", "idees"),
+    "lancer_fabrication": ("trone.noyau.commandes", "lancer_fabrication"),
     "lancer_ordre": ("trone.noyau.ordres", "lancer_ordre"),
     "marquer_visite": ("trone.noyau.assistant", "marquer_visite"),
+    "mesures_atelier": ("trone.noyau.commandes", "mesures_atelier"),
     "noter_idee": ("trone.noyau.assistant", "noter_idee"),
     "options_ordres": ("trone.noyau.ordres", "options_ordres"),
     "ordre": ("trone.noyau.ordres", "ordre"),
@@ -36,9 +46,13 @@ _EXPORTS_PARESSEUX: dict[str, tuple[str, str]] = {
     "rail": ("trone.noyau.vue", "rail"),
     "rapport": ("trone.noyau.experiences", "rapport"),
     "recuperer_ordres_interrompus": ("trone.noyau.ordres", "recuperer_ordres_interrompus"),
+    "reessayer": ("trone.noyau.commandes", "reessayer"),
     "refuser": ("trone.noyau.approbations", "refuser"),
+    "renvoyer": ("trone.noyau.commandes", "renvoyer"),
+    "reprendre": ("trone.noyau.commandes", "reprendre"),
     "sortie": ("trone.noyau.ordres", "sortie"),
     "stations": ("trone.noyau.vue", "stations"),
+    "valider_spec": ("trone.noyau.commandes", "valider_spec"),
     "verifier_promotion": ("trone.noyau.approbations", "verifier_promotion"),
     "vue": ("trone.noyau.vue", "vue"),
 }
@@ -100,7 +114,11 @@ def __getattr__(nom: str) -> Any:
     if cible is None:
         raise AttributeError(f"module {__name__!r} has no attribute {nom!r}")
     mod_nom, attr = cible
-    valeur = getattr(importlib.import_module(mod_nom), attr)
+    mod = importlib.import_module(mod_nom)
+    if mod_nom == f"{__name__}.{nom}" and callable(mod):
+        globals()[nom] = mod
+        return mod
+    valeur = getattr(mod, attr)
     globals()[nom] = valeur
     return valeur
 
@@ -117,13 +135,21 @@ __all__ = [
     "Signataire",
     "SignataireCleFichier",
     "SignataireForge",
+    "abandonner",
+    "accepter",
     "arbitre",
+    "atelier_disponible",
     "avancement",
     "brief",
     "changer_idee",
     "charger_config",
     "chercher",
     "classer_deja_champions",
+    "commande",
+    "commander",
+    "commandes",
+    "corriger_spec",
+    "depots_atelier",
     "enregistrer",
     "envoyer",
     "etat",
@@ -131,8 +157,10 @@ __all__ = [
     "file_approbation",
     "flux",
     "idees",
+    "lancer_fabrication",
     "lancer_ordre",
     "marquer_visite",
+    "mesures_atelier",
     "noter_idee",
     "options_ordres",
     "ordre",
@@ -141,9 +169,13 @@ __all__ = [
     "rail",
     "rapport",
     "recuperer_ordres_interrompus",
+    "reessayer",
     "refuser",
+    "renvoyer",
+    "reprendre",
     "sortie",
     "stations",
+    "valider_spec",
     "verifier_promotion",
     "vue",
 ]

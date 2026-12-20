@@ -512,7 +512,6 @@ def test_rail_ordre_chronologique_cap_10_et_maintenant_seul_si_calme(env_trone: 
     signataire = SignataireCleFichier(env_trone["cle_privee"])
 
     # 1 promotion signée (dans les 24h via ts actuel -> testons avec maintenant = datetime.now)
-    maintenant_reel = datetime.now(FUSEAU_PARIS)
     creer_experience(
         env_trone["labo"],
         "exp-rail-prom",
@@ -522,6 +521,7 @@ def test_rail_ordre_chronologique_cap_10_et_maintenant_seul_si_calme(env_trone: 
         challenger_sha=v2,
     )
     noyau.promouvoir(cfg, "exp-rail-prom", champion_attendu=v1, signataire=signataire)
+    maintenant_reel = datetime.now(FUSEAU_PARIS)
 
     # 10 ordres répartis dans les dernières 12 heures + 1 ordre vieux de 48 h (doit être ignoré)
     for i in range(10):
@@ -1106,7 +1106,6 @@ def test_regle6_rail_titres_reels_cap_4_delegations_et_maintenant(env_trone: dic
     depot = env_trone["depot_cible"]
     v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
     signataire = SignataireCleFichier(env_trone["cle_privee"])
-    maintenant_reel = datetime.now(FUSEAU_PARIS)
 
     # 1 promotion signée (tests-python) + 1 entrée d'ancrage au registre
     creer_experience(
@@ -1119,6 +1118,7 @@ def test_regle6_rail_titres_reels_cap_4_delegations_et_maintenant(env_trone: dic
         challenger_sha=v2,
     )
     noyau.promouvoir(cfg, "exp-r6-prom", champion_attendu=v1, signataire=signataire)
+    maintenant_reel = datetime.now(FUSEAU_PARIS)
 
     from archives.registre import Registre
 
