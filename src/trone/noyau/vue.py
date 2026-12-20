@@ -2870,10 +2870,12 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             )
         else:
             n_att = len(d.attentes_massi)
+            court = _attente_courte(d.attentes_massi[0]["quoi"])
+            n_autres = n_att - 1
             _ajouter_seg(
                 "decision",
-                texte=f"{_nombre_fr(n_att, feminin=True)} attentes",
-                suite=" demandent ta décision.",
+                texte=f"À faire : {court}",
+                suite=f" (et {n_autres} {_accord(n_autres, 'autre')}).",
                 station="atelier",
                 lies=["atelier"],
                 resume_ensuite=f"{n_att} attentes pour toi",

@@ -887,6 +887,18 @@ def test_regle3_decisions_massi_et_delegation_terminee_hors_phrase(env_trone: di
     assert segs[0]["texte"] == "Une attente : valider le budget mensuel du Livre"
     assert "Déjà fait" not in segs[0]["texte"]
 
+    # Plusieurs attentes : la phrase nomme la première et compte les autres (jamais « demandent ta décision »).
+    (cfg.hub / "attentes.md").write_text(
+        "# Attentes de Massi\n\n- Valider le budget mensuel du Livre\n- Autoriser la clé de la Forge\n"
+        "- Choisir la première commande\n",
+        encoding="utf-8",
+    )
+    v_plusieurs = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    seg = v_plusieurs["arbitre"]["segments"][0]
+    phrase = seg["texte"] + seg["suite"]
+    assert phrase == "À faire : valider le budget mensuel du Livre (et 2 autres)."
+    assert len(phrase) <= 80
+
 
 def test_regle4_delegations_titres_reconcilies_en_cours_figees_arretees_terminees(
     env_trone: dict[str, Any],
