@@ -97,14 +97,28 @@ def _depot_connu_pour_champion(cfg: Config, champ: dict[str, Any] | None) -> str
     return None
 
 
-def options_ordres(cfg: Config) -> dict[str, Any]:
+def options_ordres(
+    cfg: Config,
+    *,
+    champions_cache: dict[str, dict[str, Any] | None] | None = None,
+    champions_erreurs: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Expose les choix autorisés pour le formulaire des ordres."""
     cartouches_info: list[dict[str, Any]] = []
     for c in _lister_cartouches(cfg):
-        try:
-            champ = champion_actuel(cfg, c.nom)
-        except ErreurTrone:
+        if champions_erreurs is not None and c.nom in champions_erreurs:
             champ = None
+        elif champions_cache is not None and c.nom in champions_cache:
+            champ = champions_cache[c.nom]
+        else:
+            try:
+                champ = champion_actuel(cfg, c.nom)
+                if champions_cache is not None:
+                    champions_cache[c.nom] = champ
+            except ErreurTrone as exc:
+                champ = None
+                if champions_erreurs is not None:
+                    champions_erreurs[c.nom] = exc.message
         cartouches_info.append(
             {
                 "nom": c.nom,

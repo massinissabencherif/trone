@@ -6,10 +6,13 @@ opération à la façade via `anyio.to_thread.run_sync` et assure le rendu HTML/
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import secrets
+import threading
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
@@ -20,7 +23,7 @@ import anyio
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -28,6 +31,7 @@ from trone import noyau
 from trone.noyau.avancement import blocages_projet, prochaine_etape_projet
 from trone.noyau.config import ADRESSE_DEFAUT, Config, charger_config
 from trone.noyau.erreurs import ErreurTrone
+from trone.noyau.vue import valider_url_veille_https
 
 from .icones import generer_icone_png
 from .securite import (
@@ -112,15 +116,6 @@ def _duree_lisible(secondes: Any) -> str:
     return f"{heures} h {minutes:02d}"
 
 
-def _url_sure(valeur: Any) -> str:
-    if not isinstance(valeur, str):
-        return ""
-    propre = valeur.strip()
-    if propre.startswith("https://") or propre.startswith("http://"):
-        return propre
-    return ""
-
-
 def _libelle_etat_carte(etat: Any) -> str:
     return {
         "a_decider": "À décider",
@@ -168,7 +163,6 @@ def _construire_env_jinja() -> Environment:
     )
     env.filters["date_courte"] = _date_courte
     env.filters["duree_lisible"] = _duree_lisible
-    env.filters["url_sure"] = _url_sure
     env.filters["libelle_etat_carte"] = _libelle_etat_carte
     env.filters["libelle_statut_ordre"] = _libelle_statut_ordre
     env.filters["libelle_type_ordre"] = _libelle_type_ordre
@@ -224,6 +218,7 @@ def _charger_config_effective() -> Config:
 
 
 _RE_IDENT_STRICT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_RE_LIEN_VEILLE_ID = re.compile(r"^[0-9a-f]{16}$")
 
 
 def est_ident_strict(valeur: Any) -> bool:
@@ -318,7 +313,11 @@ def _construire_compteur_approbations(cartes: list[dict[str, Any]]) -> dict[str,
     }
 
 
-def _normaliser_veille_affichage(veille: Any) -> dict[str, Any] | None:
+def _normaliser_veille_affichage(
+    veille: Any,
+    *,
+    enregistrer_lien: Callable[[str], str | None] | None = None,
+) -> dict[str, Any] | None:
     if not isinstance(veille, dict):
         return None
     brut_items = veille.get("items")
@@ -330,11 +329,24 @@ def _normaliser_veille_affichage(veille: Any) -> dict[str, Any] | None:
             if isinstance(item, dict):
                 titre = str(item.get("titre") or item.get("title") or item.get("nom") or "")
                 source = str(item.get("source") or "")
-                url = _url_sure(item.get("url") or item.get("lien"))
+                validee = valider_url_veille_https(item.get("url") or item.get("lien"))
+                domaine = validee[1] if validee is not None else ""
+                url_ouverture = (
+                    (enregistrer_lien(validee[0]) or "")
+                    if (validee is not None and enregistrer_lien is not None)
+                    else ""
+                )
                 if titre:
-                    items.append({"titre": titre, "source": source, "url": url})
+                    items.append(
+                        {
+                            "titre": titre,
+                            "source": source,
+                            "domaine": domaine,
+                            "url_ouverture": url_ouverture,
+                        }
+                    )
             elif isinstance(item, str) and item.strip():
-                items.append({"titre": item.strip(), "source": "", "url": ""})
+                items.append({"titre": item.strip(), "source": "", "domaine": "", "url_ouverture": ""})
     trouvailles = None
     for cle in ("trouvailles_jour", "jour", "nouvelles", "total_jour"):
         val = veille.get(cle)
@@ -386,6 +398,20 @@ def creer_app(
         "signataire": signataire,
         "instance": jeton_instance,
     }
+    verrou_liens = threading.Lock()
+    liens_veille: dict[str, str] = {}
+
+    def enregistrer_lien_veille(url: str) -> str | None:
+        validee = valider_url_veille_https(url)
+        if validee is None:
+            return None
+        url_https, _domaine = validee
+        ident = hashlib.sha256(url_https.encode("utf-8")).hexdigest()[:16]
+        with verrou_liens:
+            if len(liens_veille) >= 256 and ident not in liens_veille:
+                liens_veille.pop(next(iter(liens_veille)))
+            liens_veille[ident] = url_https
+        return f"/sortie/veille/{ident}"
 
     def obtenir_cfg() -> Config:
         if etat_interne["cfg"] is None:
@@ -432,7 +458,9 @@ def creer_app(
 
     async def api_vue(_request: Request) -> JSONResponse:
         c = obtenir_cfg()
-        donnees = await anyio.to_thread.run_sync(noyau.vue, c)
+        donnees = await anyio.to_thread.run_sync(
+            lambda: noyau.vue(c, enregistrer_lien=enregistrer_lien_veille)
+        )
         return JSONResponse(donnees)
 
     async def api_brief(_request: Request) -> JSONResponse:
@@ -585,7 +613,9 @@ def creer_app(
     async def page_accueil(_request: Request) -> HTMLResponse:
         c = obtenir_cfg()
         # GET / est strictement pur : la dernière visite est marquée via POST /api/visite
-        donnees_vue = await anyio.to_thread.run_sync(noyau.vue, c)
+        donnees_vue = await anyio.to_thread.run_sync(
+            lambda: noyau.vue(c, enregistrer_lien=enregistrer_lien_veille)
+        )
         return rendre(
             "index.html",
             {
@@ -649,7 +679,10 @@ def creer_app(
             "_avancement.html",
             {
                 "avancement": av,
-                "veille_affichage": _normaliser_veille_affichage(av.get("veille")),
+                "veille_affichage": _normaliser_veille_affichage(
+                    av.get("veille"),
+                    enregistrer_lien=enregistrer_lien_veille,
+                ),
             },
         )
 
@@ -887,6 +920,23 @@ def creer_app(
             {"archives": arch, "message_ok": message_ok, "message_erreur": message_erreur},
         )
 
+    async def route_sortie_veille(request: Request) -> Response:
+        ident = request.path_params["ident"]
+        if not _RE_LIEN_VEILLE_ID.fullmatch(ident):
+            return JSONResponse(
+                {"code": "LIEN_INTROUVABLE", "message": "Lien de veille introuvable.", "details": None},
+                status_code=404,
+            )
+        with verrou_liens:
+            cible = liens_veille.get(ident)
+        validee = valider_url_veille_https(cible) if cible else None
+        if validee is None:
+            return JSONResponse(
+                {"code": "LIEN_INTROUVABLE", "message": "Lien de veille introuvable ou non autorisé.", "details": None},
+                status_code=404,
+            )
+        return RedirectResponse(url=validee[0], status_code=303)
+
     # ── Routes PWA & icônes ───────────────────────────────────────────────────
 
     async def route_manifest(_request: Request) -> Response:
@@ -956,7 +1006,8 @@ def creer_app(
         Route("/api/idees", api_idees_lister, methods=["GET"]),
         Route("/api/idees", api_idees_creer, methods=["POST"]),
         Route("/api/idees/{ident:str}", api_idees_changer, methods=["PATCH", "POST"]),
-        # PWA et statiques
+        # PWA, redirection externe validée et statiques
+        Route("/sortie/veille/{ident:str}", route_sortie_veille, methods=["GET"]),
         Route("/manifest.webmanifest", route_manifest, methods=["GET"]),
         Route("/sw.js", route_sw, methods=["GET"]),
         Route("/icon-192.png", route_icone_192, methods=["GET"]),

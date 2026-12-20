@@ -448,3 +448,332 @@ def test_bout_en_bout_api_vue_regle1_longueurs_et_cas_reels(env_trone: dict[str,
         it["quoi"] == "2 points ouverts dans la fiche"
         for it in data["stations"]["longue-vue"]["items"]
     )
+
+
+def test_api_vue_lecture_pure_laisse_dossier_trone_et_marqueur_inchanges(
+    env_trone: dict[str, Any],
+) -> None:
+    """Correction 1 : GET /api/vue et GET / ne suppriment ni ne modifient aucun fichier (dont le marqueur d'envoi)."""
+    from tests.conftest import git
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+
+    # Pose un marqueur d'envoi obsolète (upstream configuré, 0 commit en avance)
+    marqueur = cfg.dossier_trone / "archives-envoi-attente.json"
+    marqueur.parent.mkdir(parents=True, exist_ok=True)
+    marqueur.write_text(
+        json.dumps(
+            {
+                "archives": str(cfg.archives.resolve()),
+                "commit": git(cfg.archives, "rev-parse", "HEAD").stdout.strip(),
+                "ts_utc": "2026-12-18T10:00:00Z",
+                "erreur": "ancien échec",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _instantaner(dossier: Path) -> dict[str, tuple[int, bytes]]:
+        etat: dict[str, tuple[int, bytes]] = {}
+        if not dossier.exists():
+            return etat
+        for p in sorted(dossier.rglob("*")):
+            if p.is_file():
+                rel = str(p.relative_to(dossier))
+                etat[rel] = (p.stat().st_mtime_ns, p.read_bytes())
+        return etat
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        # Prend l'instantané APRÈS démarrage (jeton Bearer déjà créé dans lifespan)
+        avant_trone = _instantaner(cfg.dossier_trone)
+        avant_registre = _instantaner(cfg.archives / "registre")
+        assert "archives-envoi-attente.json" in avant_trone
+
+        hdrs_b = _headers_bearer(cfg)
+        for _ in range(3):
+            r_vue = client.get("/api/vue", headers=hdrs_b)
+            assert r_vue.status_code == 200
+            r_home = client.get("/", headers={"Host": host})
+            assert r_home.status_code == 200
+
+        assert _instantaner(cfg.dossier_trone) == avant_trone
+        assert _instantaner(cfg.archives / "registre") == avant_registre
+        assert marqueur.is_file()
+
+
+def test_js_gestes_forts_surs_zero_style_en_ligne_cles_stables_et_rafraichissements(
+    env_trone: dict[str, Any],
+) -> None:
+    """Corrections 2, 3, 4 et 5 : vérifications serveur sur index.html, style.css et app.js."""
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+    app = creer_app(cfg)
+
+    with TestClient(app, base_url=cfg.url_base) as client:
+        html = client.get("/", headers={"Host": host}).text
+        css = client.get("/static/style.css", headers={"Host": host}).text
+        js = client.get("/static/app.js", headers={"Host": host}).text
+
+    # Correction 2 : geste fort centralisé, annulé avant tout remplacement DOM, contrôle isTrusted & connexion DOM
+    assert "let gesteFortActif = null" in js
+    assert "function annulerGesteFort()" in js
+    assert "function estGesteFortEnCours()" in js
+    assert "e.isTrusted" in js
+    assert "b.isConnected" in js
+    assert "document.contains(b)" in js
+    assert "gesteFortActif.bouton !== b" in js
+    for fn_nom in ("rendrePhrase", "remplirApercu", "fermerPorte", "majLentilleOuverte", "fermerLentille", "appliquerVue"):
+        bloc = js.split(f"function {fn_nom}(", 1)[1].split("\n  }", 1)[0]
+        assert "annulerGesteFort()" in bloc, f"annulerGesteFort() manquant dans {fn_nom}"
+
+    # Correction 3 : zéro style en ligne (.style, style=, <style>), CSSStyleSheet + adoptedStyleSheets + animateMotion
+    assert not re.search(r"\.style\b", js), "Affectation .style interdite dans app.js"
+    assert "offsetPath" not in js, "offsetPath en ligne interdit dans app.js"
+    assert "new CSSStyleSheet()" in js
+    assert "adoptedStyleSheets" in js
+    assert "animateMotion" in js
+    assert "--station-x" in js and "--station-x" in css
+    assert "--station-y" in js and "--station-y" in css
+    assert "--lentille-x" in js and "--lentille-x" in css
+    assert "--lentille-y" in js and "--lentille-y" in css
+    assert not re.search(r"\sstyle\s*=", html, flags=re.I)
+
+    # Correction 4 : clés métier stables sur portes et rail + restauration du focus par clé
+    assert "data-segment-cle=" in html
+    assert "data-segment-index=" not in html
+    assert "data-rail-cle=" in html
+    assert "segmentIndex" not in js
+    assert "data-segment-cle" in js
+    assert "data-rail-cle" in js
+    assert "data-focus-cle" in js
+    assert "cleFocusPorte" in js
+    assert "cleFocusApercu" in js
+    assert "cleFocusLentille" in js
+    assert "cleFocusRail" in js
+
+    # Correction 5 : un seul rafraîchissement en vol (AbortController), génération vérifiée, bloqué pendant Touch ID / geste fort
+    assert "new AbortController()" in js
+    assert "generationRafraichissement" in js
+    assert "generationAppliquee" in js
+    assert "annulerRafraichissementEnCours()" in js
+    assert "requetesTouchIdEnCours > 0 || estGesteFortEnCours()" in js
+
+
+def test_liens_externes_veille_jamais_en_href_domaine_texte_et_redirection_https_validee(
+    env_trone: dict[str, Any],
+) -> None:
+    """Correction 7 : aucune URL de veille dans href ; domaine en texte ; route serveur qui ne redirige que vers https://."""
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+
+    pkg = cfg.hub_mcp / "src" / "hub_mcp"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    payload_hub = {
+        "mis_a_jour": "2026-12-18T17:00:00+01:00",
+        "attentes": [],
+        "livre": {"jour_eur": "0,00 €", "mois_eur": "0,00 €", "plafond_eur": "10,00 €", "pourcentage": 0},
+        "projets": [],
+        "veille": {
+            "trouvailles_jour": 4,
+            "items": [
+                {
+                    "titre": "Python 3.12 notes",
+                    "source": "rss",
+                    "url": "https://docs.python.org/3/whatsnew/3.12.html",
+                },
+                {
+                    "titre": "Lien HTTP non chiffré",
+                    "source": "rss",
+                    "url": "http://insecure.example/article",
+                },
+                {
+                    "titre": "Lien JS hostile",
+                    "source": "rss",
+                    "url": "javascript:alert(1)",
+                },
+                {
+                    "titre": "Lien loopback interne",
+                    "source": "rss",
+                    "url": "https://127.0.0.1:8766/api/etat",
+                },
+            ],
+        },
+        "delegations": [],
+    }
+    (pkg / "tableau.py").write_text(
+        f"def donnees_tableau(cfg, maintenant=None):\n    return {payload_hub!r}\n",
+        encoding="utf-8",
+    )
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        page = client.get("/", headers={"Host": host})
+        assert page.status_code == 200
+        csrf = _extraire_csrf(page.text)
+        hdrs_nav = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+
+        # 1. /api/vue : aucune URL externe brute exposée, domaine en texte + chemin serveur /sortie/veille/<hex16>
+        r_vue = client.get("/api/vue", headers=hdrs_nav)
+        assert r_vue.status_code == 200
+        corps_brut = r_vue.text
+        assert "https://docs.python.org" not in corps_brut
+        assert "http://insecure.example" not in corps_brut
+        assert "javascript:alert" not in corps_brut
+        assert "url_externe" not in corps_brut
+
+        items_lv = r_vue.json()["stations"]["longue-vue"]["items"]
+        par_titre = {it["quoi"]: it for it in items_lv}
+
+        # Article HTTPS valide : domaine en texte + route serveur interne
+        item_ok = par_titre["Python 3.12 notes"]
+        assert item_ok["meta"]["domaine"] == "docs.python.org"
+        assert "docs.python.org" in item_ok["detail"]
+        url_sortie = item_ok["meta"]["url_ouverture"]
+        assert re.fullmatch(r"/sortie/veille/[0-9a-f]{16}", url_sortie)
+
+        # Articles HTTP, javascript: et loopback : aucune route d'ouverture ni domaine cliquable
+        for titre_rejete in ("Lien HTTP non chiffré", "Lien JS hostile", "Lien loopback interne"):
+            assert "url_ouverture" not in par_titre[titre_rejete]["meta"]
+            assert "domaine" not in par_titre[titre_rejete]["meta"]
+
+        # 2. Fragment /fragments/avancement : aucun href externe, uniquement la route interne /sortie/veille/...
+        r_av = client.get("/fragments/avancement", headers=hdrs_nav)
+        assert r_av.status_code == 200
+        hrefs = re.findall(r'href="([^"]*)"', r_av.text)
+        assert hrefs == [url_sortie]
+        assert "docs.python.org" in r_av.text
+        assert "https://" not in r_av.text
+        assert "http://" not in r_av.text
+        assert "javascript:" not in r_av.text
+
+        # 3. Route serveur /sortie/veille/<id> : redirige (303) uniquement vers l'URL https:// validée
+        r_redir = client.get(
+            url_sortie,
+            headers={"Host": host, "Sec-Fetch-Site": "same-origin"},
+            follow_redirects=False,
+        )
+        assert r_redir.status_code == 303
+        assert r_redir.headers["location"] == "https://docs.python.org/3/whatsnew/3.12.html"
+        assert r_redir.headers.get("referrer-policy") == "no-referrer"
+        assert r_redir.headers.get("cache-control") == "no-store"
+
+        # 4. Identifiant inconnu, mal formé ou cross-site -> refusé (404 / 403)
+        assert client.get("/sortie/veille/0000000000000000", headers={"Host": host}, follow_redirects=False).status_code == 404
+        assert client.get("/sortie/veille/pas-hex", headers={"Host": host}, follow_redirects=False).status_code == 404
+        assert (
+            client.get(
+                url_sortie,
+                headers={"Host": host, "Sec-Fetch-Site": "cross-site"},
+                follow_redirects=False,
+            ).status_code
+            == 403
+        )
+
+        # 5. app.js n'injecte jamais url_externe dans href
+        js = client.get("/static/app.js", headers={"Host": host}).text
+        assert "url_externe" not in js
+        assert "RE_URL_SORTIE_VEILLE" in js
+
+
+def test_performance_api_vue_jeu_realiste_50_experiences_et_2000_lignes_journal_sous_200ms(
+    env_trone: dict[str, Any],
+) -> None:
+    """Correction 6 : jeu réaliste (>= 50 expériences, journal de 2 000 lignes) -> /api/vue < 200 ms."""
+    from datetime import timedelta
+
+    from archives.registre import Registre
+
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    host = f"{cfg.adresse}:{cfg.port}"
+    depot = env_trone["depot_cible"]
+    v1, v2, v3 = env_trone["sha_v1"], env_trone["sha_v2"], env_trone["sha_v3"]
+    maintenant = datetime.now(FUSEAU_PARIS)
+
+    # 1. 55 expériences réalistes dans ~/.labo-ia/banc/experiences/
+    for idx in range(55):
+        creer_experience(
+            env_trone["labo"],
+            f"exp-perf-real-{idx:03d}",
+            champion_depot=depot,
+            champion_sha=v1,
+            challenger_depot=depot,
+            challenger_sha=v2 if idx % 2 == 0 else v3,
+            decision="promouvoir" if idx < 5 else "garder",
+            termine_le=(maintenant - timedelta(minutes=idx + 1)).isoformat(timespec="seconds"),
+        )
+
+    # 2. Registre avec 25 entrées réalistes
+    reg = Registre(cfg.registre_chemin)
+    for idx in range(25):
+        reg.ajouter_si_absent(
+            type="decision",
+            id=f"forge:decision:perf-real-{idx:03d}",
+            objet=f"Décision perf {idx}",
+            empreintes={},
+            origine="trone",
+            ts=(maintenant - timedelta(minutes=30 + idx)).isoformat(timespec="seconds"),
+        )
+
+    # 3. Journal Vigie de 2 000 lignes sur la journée
+    journal_dir = env_trone["labo"] / "journal"
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    lignes: list[str] = []
+    debut_j = maintenant - timedelta(hours=3)
+    for idx in range(2000):
+        t_ev = debut_j + timedelta(seconds=idx * 5)
+        lignes.append(
+            json.dumps(
+                {
+                    "v": 1,
+                    "ts": t_ev.isoformat(timespec="seconds"),
+                    "agent": "antigravity" if idx % 2 == 0 else "codex",
+                    "session": f"sess-perf-{idx % 40}",
+                    "projet": "trone",
+                    "titre": f"tache perf {idx % 40}",
+                    "statut": "actif" if idx % 10 != 9 else "inactif",
+                },
+                ensure_ascii=False,
+            )
+        )
+    (journal_dir / f"{maintenant.date().isoformat()}.jsonl").write_text(
+        "\n".join(lignes) + "\n", encoding="utf-8"
+    )
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        r0 = client.get("/", headers={"Host": host})
+        assert r0.status_code == 200
+        csrf = _extraire_csrf(r0.text)
+        hdrs_nav = {"Host": host, "Sec-Fetch-Site": "same-origin", "X-Trone-CSRF": csrf}
+
+        # 1er appel /api/vue (chauffe les caches mtime) + mesure du polling réaliste
+        r_warm = client.get("/api/vue", headers=hdrs_nav)
+        assert r_warm.status_code == 200
+        assert len(r_warm.json()["approbations_ids"]) == 5
+
+        t0 = time.perf_counter()
+        r_vue = client.get("/api/vue", headers=hdrs_nav)
+        duree_vue_ms = (time.perf_counter() - t0) * 1000.0
+        assert r_vue.status_code == 200
+        assert duree_vue_ms < 200.0, (
+            f"GET /api/vue trop lent sur jeu réaliste (55 exp, 2000 lignes) : {duree_vue_ms:.1f} ms"
+        )
+
+        t1 = time.perf_counter()
+        r_home = client.get("/", headers={"Host": host})
+        duree_home_ms = (time.perf_counter() - t1) * 1000.0
+        assert r_home.status_code == 200
+        assert duree_home_ms < 200.0, (
+            f"GET / trop lent sur jeu réaliste (55 exp, 2000 lignes) : {duree_home_ms:.1f} ms"
+        )
+

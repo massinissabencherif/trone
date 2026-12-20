@@ -1256,3 +1256,209 @@ def test_regle7_station_marteau_compteur_en_cours_et_figees_en_erreur(
     assert marteau["erreur"] == 1
     assert marteau["etat"] == "erreur"
     assert marteau["ligne"] == "1 délégation figée"
+
+
+def test_cles_metier_stables_segments_arbitre_et_rail(env_trone: dict[str, Any]) -> None:
+    """Correction 4 : chaque segment d'arbitre et cran de rail a une clé métier stable (pas un indice)."""
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+
+    # 1. D'abord seule une promotion attend -> segment banc:decision en position 0
+    creer_experience(
+        env_trone["labo"],
+        "exp-cle-1",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+    )
+    vue1 = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    segs1 = vue1["arbitre"]["segments"]
+    assert segs1[0]["station"] == "banc"
+    cle_banc_avant = segs1[0]["cle"]
+    assert cle_banc_avant == "banc:decision"
+
+    # 2. Un blocage prioritaire arrive en position 0 : le segment Banc garde la MÊME clé métier
+    dossier_ordre = cfg.ordres_dossier / "veille-cle-err"
+    dossier_ordre.mkdir(parents=True, exist_ok=True)
+    (dossier_ordre / "ordre.json").write_text(
+        json.dumps(
+            {
+                "id": "veille-cle-err",
+                "type": "veille",
+                "params": {},
+                "statut": "erreur",
+                "debut": "2026-12-18T17:10:00+01:00",
+                "fin": "2026-12-18T17:11:00+01:00",
+                "code_retour": 1,
+                "erreur": "timeout",
+            }
+        ),
+        encoding="utf-8",
+    )
+    vue2 = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    segs2 = vue2["arbitre"]["segments"]
+    assert len(segs2) >= 2
+    assert segs2[0]["station"] == "longue-vue"
+    assert segs2[0]["cle"] == "longue-vue:blocage"
+    assert segs2[1]["station"] == "banc"
+    assert segs2[1]["cle"] == cle_banc_avant
+    assert len({s["cle"] for s in segs2}) == len(segs2)
+
+    # 3. Rail : chaque cran a une clé unique et "maintenant" porte "rail:maintenant"
+    rail = vue2["rail"]
+    assert all(isinstance(ev.get("cle"), str) and ev["cle"] for ev in rail)
+    assert len({ev["cle"] for ev in rail}) == len(rail)
+    crans_now = [ev for ev in rail if ev["classe"] == "maintenant"]
+    assert len(crans_now) == 1
+    assert crans_now[0]["cle"] == "rail:maintenant"
+
+
+def test_vue_mutualise_lectures_experiences_registre_et_git(
+    env_trone: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Correction 6 : une requête vue(cfg) mutualise expériences (1x), registre (1x) et Git (1x en régime permanent)."""
+    import trone.noyau.approbations as approb_mod
+    import trone.noyau.archives as archives_mod
+    import trone.noyau.vue as vue_mod
+
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
+    creer_experience(
+        env_trone["labo"],
+        "exp-mut-1",
+        champion_depot=depot,
+        champion_sha=v1,
+        challenger_depot=depot,
+        challenger_sha=v2,
+    )
+
+    # Chauffe le cache HEAD immuable une première fois
+    noyau.vue(cfg, maintenant=MAINTENANT_REF)
+
+    compteurs = {"exp_vue": 0, "exp_approb": 0, "registre": 0, "git": 0}
+    vrai_lister_vue = vue_mod.lister_experiences
+    vrai_lister_approb = approb_mod.lister_experiences
+    vrai_reg_vue = vue_mod.lire_registre_cache
+    vrai_reg_arch = archives_mod.lire_registre_cache
+    vrai_git = archives_mod._git
+
+    def _compter_exp_vue(c: Any) -> Any:
+        compteurs["exp_vue"] += 1
+        return vrai_lister_vue(c)
+
+    def _compter_exp_approb(c: Any) -> Any:
+        compteurs["exp_approb"] += 1
+        return vrai_lister_approb(c)
+
+    def _compter_reg_vue(*args: Any, **kwargs: Any) -> Any:
+        compteurs["registre"] += 1
+        return vrai_reg_vue(*args, **kwargs)
+
+    def _compter_reg_arch(*args: Any, **kwargs: Any) -> Any:
+        compteurs["registre"] += 1
+        return vrai_reg_arch(*args, **kwargs)
+
+    def _compter_git(*args: Any, **kwargs: Any) -> Any:
+        compteurs["git"] += 1
+        return vrai_git(*args, **kwargs)
+
+    monkeypatch.setattr(vue_mod, "lister_experiences", _compter_exp_vue)
+    monkeypatch.setattr(approb_mod, "lister_experiences", _compter_exp_approb)
+    monkeypatch.setattr(vue_mod, "lire_registre_cache", _compter_reg_vue)
+    monkeypatch.setattr(archives_mod, "lire_registre_cache", _compter_reg_arch)
+    monkeypatch.setattr(archives_mod, "_git", _compter_git)
+
+    res = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    assert res["version_api"] == 1
+    assert compteurs["exp_vue"] == 1
+    assert compteurs["exp_approb"] == 0, "approbations ne doit pas relire les expériences"
+    assert compteurs["registre"] == 1, f"registre lu {compteurs['registre']} fois au lieu d'1"
+    assert compteurs["git"] == 1, f"git appelé {compteurs['git']} fois au lieu d'1"
+
+
+def test_caches_mtime_registre_et_journal_invalidations(
+    env_trone: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Correction 6 : le cache du registre et du journal évite les relectures et s'invalide dès que mtime/taille change."""
+    from archives.registre import Registre
+
+    import trone.noyau.archives as archives_mod
+    import trone.noyau.vue as vue_mod
+
+    cfg = env_trone["cfg"]
+    _ecrire_journal_vigie(
+        env_trone["labo"],
+        [
+            {
+                "v": 1,
+                "ts": "2026-12-18T17:20:00+01:00",
+                "agent": "antigravity",
+                "session": "sess-cache-1",
+                "projet": "atelier",
+                "titre": "atelier cache 1",
+                "statut": "actif",
+            }
+        ],
+    )
+    journal_fichier = env_trone["labo"] / "journal" / "2026-12-18.jsonl"
+
+    # 1re lecture : alimente les caches
+    v1 = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    assert v1["stations"]["marteau"]["travaille"] == 1
+
+    # 2e lecture sans modification : ne doit relire ni registre.jsonl ni le journal sur disque
+    lectures_disque: list[Path] = []
+    vrai_read_bytes = Path.read_bytes
+    vrai_read_text = Path.read_text
+
+    def _espion_read_bytes(self: Path) -> bytes:
+        lectures_disque.append(self.resolve())
+        return vrai_read_bytes(self)
+
+    def _espion_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        lectures_disque.append(self.resolve())
+        return vrai_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", _espion_read_bytes)
+    monkeypatch.setattr(Path, "read_text", _espion_read_text)
+
+    v2 = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    assert v2["stations"]["marteau"]["travaille"] == 1
+    assert cfg.registre_chemin.resolve() not in lectures_disque
+    assert journal_fichier.resolve() not in lectures_disque
+
+    monkeypatch.undo()
+
+    # Modification du registre et du journal : invalidation immédiate
+    Registre(cfg.registre_chemin).ajouter_si_absent(
+        type="decision",
+        id="forge:decision:cache-inval-1",
+        objet="Nouvelle décision",
+        empreintes={},
+        origine="trone",
+    )
+    with journal_fichier.open("a", encoding="utf-8") as flux:
+        flux.write(
+            json.dumps(
+                {
+                    "v": 1,
+                    "ts": "2026-12-18T17:25:00+01:00",
+                    "agent": "antigravity",
+                    "session": "sess-cache-1",
+                    "projet": "atelier",
+                    "statut": "inactif",
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+
+    v3 = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    assert v3["stations"]["marteau"]["travaille"] == 0
+    assert v3["stations"]["archives"]["attend"] == 1
+    assert archives_mod.etat_archives(cfg)["nb_entrees"] == 1
+    assert len(vue_mod._lire_fichier_journal_cache(journal_fichier)) == 2
+

@@ -155,8 +155,45 @@ svg.anneau {
 
 .station {
   position: absolute;
+  left: var(--station-x, 50%);
+  top: var(--station-y, 50%);
   transform: translate(-50%, -12px);
   transition: opacity var(--vite);
+}
+
+.station[data-id="longue-vue"] {
+  --station-x: 50%;
+  --station-y: 13%;
+}
+
+.station[data-id="atelier"] {
+  --station-x: 80%;
+  --station-y: 27%;
+}
+
+.station[data-id="marteau"] {
+  --station-x: 87%;
+  --station-y: 58%;
+}
+
+.station[data-id="enclume"] {
+  --station-x: 66%;
+  --station-y: 83%;
+}
+
+.station[data-id="banc"] {
+  --station-x: 34%;
+  --station-y: 83%;
+}
+
+.station[data-id="archives"] {
+  --station-x: 13%;
+  --station-y: 58%;
+}
+
+.station[data-id="arsenal"] {
+  --station-x: 20%;
+  --station-y: 27%;
 }
 
 .station > button {
@@ -339,6 +376,8 @@ svg.anneau {
 /* ── lentille : la station ouverte sur place ───────── */
 .lentille {
   position: absolute;
+  left: var(--lentille-x, 50%);
+  top: var(--lentille-y, 50%);
   width: min(400px, 90vw);
   max-height: min(68vh, 520px);
   overflow-y: auto;
@@ -429,14 +468,18 @@ svg.anneau {
 }
 
 .lien-externe {
+  white-space: nowrap;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
   color: var(--texte);
-  text-decoration: underline;
-  text-decoration-color: var(--faible);
-  text-underline-offset: 3px;
+  text-decoration: none;
+  box-shadow: inset 0 0 0 1px var(--trait);
 }
 
 .lien-externe:hover {
-  text-decoration-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--accent);
 }
 
 /* ── formulaires compacts (lentilles et palette) ───── */
@@ -752,6 +795,8 @@ dialog.palette::backdrop {
 
   .station {
     position: static;
+    left: auto;
+    top: auto;
     transform: none;
   }
 
@@ -771,6 +816,8 @@ dialog.palette::backdrop {
 
   .lentille {
     position: static;
+    left: auto;
+    top: auto;
     width: auto;
     max-height: none;
     margin: 6px 0 14px;

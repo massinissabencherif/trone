@@ -33,7 +33,8 @@
           <button
             type="button"
             class="porte{% if seg.type == 'blocage' %} alerte{% endif %}"
-            data-segment-index="{{ loop.index0 }}"
+            data-segment-cle="{{ seg.cle }}"
+            data-segment-type="{{ seg.type }}"
             data-station="{{ seg.station }}"
             aria-expanded="false"
             aria-controls="apercu"
@@ -83,7 +84,7 @@
     <ol id="rail">
       {% for ev in vue.rail %}
         <li class="{{ ev.classe }}">
-          <button type="button" data-station="{{ ev.station or '' }}"{% if ev.classe == 'maintenant' %} aria-current="time"{% endif %}>
+          <button type="button" data-rail-cle="{{ ev.cle }}" data-station="{{ ev.station or '' }}"{% if ev.classe == 'maintenant' %} aria-current="time"{% endif %}>
             <span class="h">{{ ev.quand }}</span>
             <span class="q">{{ ev.quoi }}</span>
           </button>

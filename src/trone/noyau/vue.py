@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import importlib.util
+import ipaddress
 import json
 import re
 import sys
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-
-from archives.registre import Registre
+from urllib.parse import urlsplit
 
 from ._outils import FUSEAU_PARIS
 from . import approbations as _approbations
 from .approbations import Carte
-from .archives import etat_archives
+from .archives import etat_archives, lire_registre_cache
 from .assistant import idees as lister_idees
 from .avancement import avancement, blocages_projet, nettoyer_markdown
 from .config import Config
@@ -216,13 +218,128 @@ def _est_ident_strict(valeur: Any) -> bool:
     )
 
 
-def _url_sure(valeur: Any) -> str:
+_RE_DOMAINE_VALIDE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+_CACHE_JOURNAL_MAX = 64
+_LOCK_CACHE_JOURNAL = threading.Lock()
+# chemin_resolu -> ((mtime_ns, size, ino), liste_evenements_parses)
+_CACHE_JOURNAL: dict[Path, tuple[tuple[int, int, int], list[dict[str, Any]]]] = {}
+
+_CACHE_DOSSIER_DELEG_MAX = 256
+_LOCK_CACHE_DOSSIER_DELEG = threading.Lock()
+_CACHE_DOSSIER_DELEG: dict[
+    tuple[Path, str],
+    tuple[tuple[int, int, int] | None, tuple[int, int, int] | None, dict[str, Any]],
+] = {}
+
+
+def valider_url_veille_https(valeur: Any) -> tuple[str, str] | None:
+    """Valide strictement une URL externe de veille en HTTPS et retourne (url_https, domaine)."""
     if not isinstance(valeur, str):
-        return ""
+        return None
     propre = valeur.strip()
-    if propre.startswith("https://") or propre.startswith("http://"):
-        return propre
-    return ""
+    if not propre or len(propre) > 2048:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in propre):
+        return None
+    try:
+        decoupe = urlsplit(propre)
+    except ValueError:
+        return None
+    if decoupe.scheme.lower() != "https":
+        return None
+    if not decoupe.netloc or decoupe.username is not None or decoupe.password is not None:
+        return None
+    hote = (decoupe.hostname or "").strip().lower().rstrip(".")
+    if not hote:
+        return None
+    try:
+        ip = ipaddress.ip_address(hote)
+    except ValueError:
+        if not _RE_DOMAINE_VALIDE.fullmatch(hote):
+            return None
+        if hote == "localhost" or hote.endswith(".local") or hote.endswith(".localhost"):
+            return None
+    else:
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return None
+    domaine = hote[4:] if hote.startswith("www.") and hote.count(".") >= 2 else hote
+    return propre, domaine
+
+
+def _stat_clef_fichier(chemin: Path) -> tuple[int, int, int] | None:
+    try:
+        st = chemin.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _lire_fichier_journal_cache(fichier: Path) -> list[dict[str, Any]]:
+    """Lit et parse un fichier journal Vigie (.jsonl) avec cache invalidé par mtime/taille/inode."""
+    cle_stat = _stat_clef_fichier(fichier)
+    if cle_stat is None:
+        return []
+    try:
+        cle_chemin = fichier.resolve()
+    except OSError:
+        cle_chemin = fichier
+
+    with _LOCK_CACHE_JOURNAL:
+        en_cache = _CACHE_JOURNAL.get(cle_chemin)
+        if en_cache is not None and en_cache[0] == cle_stat:
+            return en_cache[1]
+
+    try:
+        contenu = fichier.read_text(encoding="utf-8")
+    except OSError:
+        return []
+
+    parses: list[dict[str, Any]] = []
+    for brute in contenu.splitlines():
+        ligne = brute.strip()
+        if not ligne:
+            continue
+        try:
+            ev = json.loads(ligne)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        agent = str(ev.get("agent") or "").strip()
+        if not agent or agent.casefold() == "trone":
+            continue
+        dt = _parser_ts(ev.get("ts"))
+        if dt is None:
+            continue
+        titre_ev = _nettoyer_sans_chemin(ev.get("titre") or "")
+        if _est_libelle_brut_journal(titre_ev):
+            titre_ev = ""
+        parses.append(
+            {
+                "dt": dt,
+                "agent": _nom_agent(agent),
+                "agent_cf": agent.casefold(),
+                "session": str(ev.get("session") or "").strip(),
+                "projet": _nettoyer_sans_chemin(ev.get("projet") or ""),
+                "detail": str(ev.get("detail") or "").strip(),
+                "dossier": str(ev.get("dossier") or "").strip(),
+                "titre": titre_ev,
+                "statut": str(ev.get("statut") or "").strip().casefold(),
+            }
+        )
+
+    with _LOCK_CACHE_JOURNAL:
+        if len(_CACHE_JOURNAL) >= _CACHE_JOURNAL_MAX and cle_chemin not in _CACHE_JOURNAL:
+            _CACHE_JOURNAL.pop(next(iter(_CACHE_JOURNAL)))
+        _CACHE_JOURNAL[cle_chemin] = (cle_stat, parses)
+    return parses
 
 
 def _nombre_fr(n: int, *, feminin: bool = False) -> str:
@@ -533,8 +650,20 @@ def _lire_dossier_delegation(
 
     f_res = dossier / "resultat.json"
     f_rap = dossier / "rapport.md"
-    a_resultat = f_res.is_file()
-    a_rapport = f_rap.is_file()
+    cle_res = _stat_clef_fichier(f_res) if f_res.is_file() else None
+    cle_rap = _stat_clef_fichier(f_rap) if f_rap.is_file() else None
+    a_resultat = cle_res is not None
+    a_rapport = cle_rap is not None
+
+    try:
+        cle_dossier = (dossier.resolve(), chantier_defaut)
+    except OSError:
+        cle_dossier = (dossier, chantier_defaut)
+
+    with _LOCK_CACHE_DOSSIER_DELEG:
+        en_cache = _CACHE_DOSSIER_DELEG.get(cle_dossier)
+        if en_cache is not None and en_cache[0] == cle_res and en_cache[1] == cle_rap:
+            return dict(en_cache[2])
 
     ok = True
     raison = ""
@@ -603,7 +732,7 @@ def _lire_dossier_delegation(
             except OSError:
                 fin_dt = maintenant
 
-    return {
+    info_dossier = {
         "nom": dossier.name,
         "chemin": str(dossier),
         "a_resultat": a_resultat,
@@ -619,6 +748,11 @@ def _lire_dossier_delegation(
         "fin_dt": fin_dt,
         "duree_s": duree_s,
     }
+    with _LOCK_CACHE_DOSSIER_DELEG:
+        if len(_CACHE_DOSSIER_DELEG) >= _CACHE_DOSSIER_DELEG_MAX and cle_dossier not in _CACHE_DOSSIER_DELEG:
+            _CACHE_DOSSIER_DELEG.pop(next(iter(_CACHE_DOSSIER_DELEG)))
+        _CACHE_DOSSIER_DELEG[cle_dossier] = (cle_res, cle_rap, dict(info_dossier))
+    return info_dossier
 
 
 def _scanner_dossiers_delegations(cfg: Config, maintenant: datetime) -> dict[str, dict[str, Any]]:
@@ -712,7 +846,7 @@ def _charger_delegations(
     fenetre_fin = maintenant + timedelta(minutes=5)
     dossiers = _scanner_dossiers_delegations(cfg, maintenant)
 
-    # 1. Lecture du journal Vigie sur les dernières 24 h
+    # 1. Lecture du journal Vigie sur les dernières 24 h (avec cache mtime par fichier)
     evenements: list[tuple[datetime, int, dict[str, Any]]] = []
     dossier_journal = cfg.labo / "journal"
     if dossier_journal.is_dir():
@@ -726,25 +860,9 @@ def _charger_delegations(
                 continue
             if date_fichier < date_min or date_fichier > date_max:
                 continue
-            try:
-                contenu = fichier.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            for brute in contenu.splitlines():
-                ligne = brute.strip()
-                if not ligne:
-                    continue
-                try:
-                    ev = json.loads(ligne)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                agent = str(ev.get("agent") or "").strip()
-                if not agent or agent.casefold() == "trone":
-                    continue
-                dt = _parser_ts(ev.get("ts"))
-                if dt is None or dt < fenetre_debut or dt > fenetre_fin:
+            for ev in _lire_fichier_journal_cache(fichier):
+                dt = ev["dt"]
+                if dt < fenetre_debut or dt > fenetre_fin:
                     continue
                 evenements.append((dt, index_ordre, ev))
                 index_ordre += 1
@@ -755,16 +873,14 @@ def _charger_delegations(
     sessions_fermees: list[dict[str, Any]] = []
 
     for dt, _idx, ev in evenements:
-        agent = str(ev.get("agent") or "").strip()
-        agent_cf = agent.casefold()
-        session = str(ev.get("session") or "").strip()
-        projet = _nettoyer_sans_chemin(ev.get("projet") or "")
-        detail = str(ev.get("detail") or "").strip()
-        dossier_ev = str(ev.get("dossier") or "").strip()
-        titre_ev = _nettoyer_sans_chemin(ev.get("titre") or "")
-        if _est_libelle_brut_journal(titre_ev):
-            titre_ev = ""
-        statut = str(ev.get("statut") or "").strip().casefold()
+        agent_nom = ev["agent"]
+        agent_cf = ev["agent_cf"]
+        session = ev["session"]
+        projet = ev["projet"]
+        detail = ev["detail"]
+        dossier_ev = ev["dossier"]
+        titre_ev = ev["titre"]
+        statut = ev["statut"]
         cle = (agent_cf, session) if session else (agent_cf, projet.casefold())
 
         if statut == "actif":
@@ -781,7 +897,7 @@ def _charger_delegations(
                     existante["titre"] = titre_ev
             else:
                 sessions_ouvertes[cle] = {
-                    "agent": _nom_agent(agent),
+                    "agent": agent_nom,
                     "agent_cf": agent_cf,
                     "session": session,
                     "projet": projet,
@@ -799,7 +915,7 @@ def _charger_delegations(
                     ouverte = sessions_ouvertes.pop(cles_agent[0])
             sessions_fermees.append(
                 {
-                    "agent": _nom_agent(agent),
+                    "agent": agent_nom,
                     "agent_cf": agent_cf,
                     "session": session or (ouverte["session"] if ouverte else ""),
                     "projet": projet or (ouverte["projet"] if ouverte else ""),
@@ -984,15 +1100,6 @@ def _points_ouverts_par_station(av: dict[str, Any]) -> dict[str, list[dict[str, 
     return par_station
 
 
-def _lire_entrees_registre(cfg: Config) -> list[dict[str, Any]]:
-    if not cfg.archives.is_dir() or not cfg.registre_chemin.is_file():
-        return []
-    try:
-        return Registre(cfg.registre_chemin).entrees()
-    except (OSError, ValueError, json.JSONDecodeError):
-        return []
-
-
 def _nom_objet_carte(carte: Carte) -> str:
     chall = carte.challenger.split("@", 1)[0].strip() if carte.challenger else ""
     if chall and chall != carte.cartouche:
@@ -1036,7 +1143,11 @@ def _cle_ordre_superposition(ordre: dict[str, Any]) -> tuple[str, str]:
     return (t, cible)
 
 
-def _normaliser_veille(veille: Any) -> tuple[int | None, list[dict[str, str]]]:
+def _normaliser_veille(
+    veille: Any,
+    *,
+    enregistrer_lien: Callable[[str], str | None] | None = None,
+) -> tuple[int | None, list[dict[str, str]]]:
     if not isinstance(veille, dict):
         return None, []
     brut = veille.get("items")
@@ -1048,11 +1159,31 @@ def _normaliser_veille(veille: Any) -> tuple[int | None, list[dict[str, str]]]:
             if isinstance(item, dict):
                 titre = nettoyer_markdown(item.get("titre") or item.get("title") or item.get("nom") or "")
                 source = nettoyer_markdown(item.get("source") or "")
-                url = _url_sure(item.get("url") or item.get("lien"))
+                validee = valider_url_veille_https(item.get("url") or item.get("lien"))
+                domaine = validee[1] if validee is not None else ""
+                url_ouverture = (
+                    (enregistrer_lien(validee[0]) or "")
+                    if (validee is not None and enregistrer_lien is not None)
+                    else ""
+                )
                 if titre:
-                    articles.append({"titre": titre, "source": source, "url": url})
+                    articles.append(
+                        {
+                            "titre": titre,
+                            "source": source,
+                            "domaine": domaine,
+                            "url_ouverture": url_ouverture,
+                        }
+                    )
             elif isinstance(item, str) and item.strip():
-                articles.append({"titre": nettoyer_markdown(item), "source": "", "url": ""})
+                articles.append(
+                    {
+                        "titre": nettoyer_markdown(item),
+                        "source": "",
+                        "domaine": "",
+                        "url_ouverture": "",
+                    }
+                )
     total: int | None = None
     for cle in ("trouvailles_jour", "jour", "nouvelles", "total_jour"):
         val = veille.get(cle)
@@ -1085,20 +1216,52 @@ class _DonneesVue:
     delegations_echouees: list[dict[str, Any]]
     atelier_disponible: bool
     avertissements: list[str]
+    enregistrer_lien: Callable[[str], str | None] | None = None
 
 
-def _collecter_donnees(cfg: Config, maintenant: datetime | None = None) -> _DonneesVue:
+def _collecter_donnees(
+    cfg: Config,
+    maintenant: datetime | None = None,
+    *,
+    enregistrer_lien: Callable[[str], str | None] | None = None,
+) -> _DonneesVue:
     dt_now = _normaliser_maintenant(maintenant)
-    cartes, avert_approb = _approbations.file_approbation_avec_avertissements(cfg)
+
+    # Lectures mutualisées une seule fois pour toute la requête /api/vue
+    experiences, avert_exp = lister_experiences(cfg)
+    if cfg.archives.is_dir():
+        registre_precharge = lire_registre_cache(cfg.registre_chemin, verifier=True)
+        entrees, _err_verif, err_lect, _octets = registre_precharge
+        err_reg_approb = [f"Registre des Archives illisible : {err_lect}"] if err_lect else []
+    else:
+        registre_precharge = None
+        entrees = []
+        err_reg_approb = [f"Dépôt Archives introuvable : {cfg.archives}"]
+
+    champions_cache: dict[str, dict[str, Any] | None] = {}
+    champions_erreurs: dict[str, str] = {}
+
+    with _approbations.avec_collecte_partagee(
+        experiences=experiences,
+        avertissements_exp=avert_exp,
+        entrees_registre=entrees,
+        err_registre=err_reg_approb,
+        champions_cache=champions_cache,
+        champions_erreurs=champions_erreurs,
+    ):
+        cartes, avert_approb = _approbations.file_approbation_avec_avertissements(cfg)
+
     av = avancement(cfg)
     attentes_massi = _charger_attentes_massi(cfg, av)
     points_ouverts = _points_ouverts_par_station(av)
-    arch = etat_archives(cfg)
-    entrees = _lire_entrees_registre(cfg)
+    arch = etat_archives(cfg, registre_precharge=registre_precharge)
     liste_ordres = lister_ordres(cfg)
-    opts = options_ordres(cfg)
+    opts = options_ordres(
+        cfg,
+        champions_cache=champions_cache,
+        champions_erreurs=champions_erreurs,
+    )
     liste_idees = lister_idees(cfg)
-    experiences, avert_exp = lister_experiences(cfg)
     en_cours_dl, figees_dl, terminees_dl, echouees_dl = _charger_delegations(cfg, dt_now)
 
     avertissements: list[str] = []
@@ -1132,6 +1295,7 @@ def _collecter_donnees(cfg: Config, maintenant: datetime | None = None) -> _Donn
         delegations_echouees=echouees_dl,
         atelier_disponible=_atelier_disponible(),
         avertissements=avertissements,
+        enregistrer_lien=enregistrer_lien,
     )
 
 
@@ -1270,7 +1434,10 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
         return [o for o in liste if o.get("type") == type_cible]
 
     # 1. Longue-vue
-    nb_trouvailles, articles_veille = _normaliser_veille(d.avancement.get("veille"))
+    nb_trouvailles, articles_veille = _normaliser_veille(
+        d.avancement.get("veille"),
+        enregistrer_lien=d.enregistrer_lien,
+    )
     veille_en_cours = _filtrer(en_cours, "veille")
     veille_erreurs = _filtrer(erreurs, "veille")
     lv_trav = len(veille_en_cours)
@@ -1291,13 +1458,19 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
     for o in veille_erreurs + veille_en_cours:
         lv_items.append(_item_ordre(o))
     for art in articles_veille[:8]:
+        detail_parts = [p for p in (art["source"], art["domaine"]) if p]
+        meta_art: dict[str, Any] = {}
+        if art["domaine"]:
+            meta_art["domaine"] = art["domaine"]
+        if art["url_ouverture"]:
+            meta_art["url_ouverture"] = art["url_ouverture"]
         lv_items.append(
             {
                 "quoi": art["titre"],
-                "detail": art["source"] or "veille du jour",
+                "detail": " · ".join(detail_parts) if detail_parts else "veille du jour",
                 "geste": None,
                 "gestes": [],
-                "meta": {"url_externe": art["url"]} if art["url"] else {},
+                "meta": meta_art,
             }
         )
     lv_items.extend(d.points_ouverts_stations.get("longue-vue", []))
@@ -1904,6 +2077,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
         station: str,
         lies: list[str] | None = None,
         resume_ensuite: str | None = None,
+        cle: str | None = None,
     ) -> None:
         nonlocal rang_insertion
         t_borne, s_borne = _segment_borne(texte, suite, limite=_SEGMENT_MAX)
@@ -1916,6 +2090,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
                 _PRIORITE_ARBITRE[type_seg],
                 rang_insertion,
                 {
+                    "cle": cle or f"{station}:{type_seg}",
                     "texte": t_borne,
                     "suite": s_borne,
                     "station": station,
@@ -1986,6 +2161,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             station="enclume",
             lies=["enclume"],
             resume_ensuite=f"l'ordre « {lib} » a échoué",
+            cle="enclume:blocage:ordre",
         )
 
     if d.delegations_echouees:
@@ -2001,6 +2177,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
                 station="marteau",
                 lies=lies_ec,
                 resume_ensuite=f"délégation « {titre_ec} » en échec",
+                cle="marteau:blocage:echouees",
             )
         else:
             n_ec = len(d.delegations_echouees)
@@ -2011,6 +2188,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
                 station="marteau",
                 lies=["marteau"],
                 resume_ensuite=f"{n_ec} délégations en échec dans le Marteau",
+                cle="marteau:blocage:echouees",
             )
 
     if d.delegations_figees:
@@ -2027,6 +2205,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
                 station="marteau",
                 lies=lies_f,
                 resume_ensuite=f"« {titre_f} » figée depuis {depuis}",
+                cle="marteau:blocage:figees",
             )
         else:
             n_f = len(d.delegations_figees)
@@ -2037,6 +2216,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
                 station="marteau",
                 lies=["marteau"],
                 resume_ensuite=f"{n_f} délégations figées dans le Marteau",
+                cle="marteau:blocage:figees",
             )
 
     # ── 2. DÉCISIONS POUR MASSI (Règle 3 : Banc, Archives, attentes.md ; jamais délégations terminées)
@@ -2264,6 +2444,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             ]
             segments = [
                 {
+                    "cle": "marteau:information",
                     "texte": t_calme,
                     "suite": s_calme,
                     "station": "marteau",
@@ -2286,6 +2467,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             )
             segments = [
                 {
+                    "cle": f"{st0}:information",
                     "texte": t_calme,
                     "suite": s_calme,
                     "station": st0,
@@ -2307,6 +2489,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             )
             segments = [
                 {
+                    "cle": "longue-vue:information",
                     "texte": t_calme,
                     "suite": s_calme,
                     "station": "longue-vue",
@@ -2321,6 +2504,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             )
             segments = [
                 {
+                    "cle": "archives:information",
                     "texte": t_calme,
                     "suite": s_calme,
                     "station": "archives",
@@ -2415,6 +2599,7 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
             timestamps_ancrages.append(dt)
             evenements_hors_deleg.append(
                 {
+                    "cle": f"rail:registre:{eid or dt.isoformat(timespec='seconds')}",
                     "quand": _formater_quand_rail(dt, d.maintenant),
                     "quoi": "Registre ancré",
                     "classe": "passe",
@@ -2429,6 +2614,7 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
             quoi = f"Promotion {cartouche}" if cartouche else (objet or "Promotion enregistrée")
             evenements_hors_deleg.append(
                 {
+                    "cle": f"rail:registre:{eid or dt.isoformat(timespec='seconds')}",
                     "quand": _formater_quand_rail(dt, d.maintenant),
                     "quoi": _tronquer(quoi, _RAIL_QUOI_MAX),
                     "classe": "passe",
@@ -2446,6 +2632,7 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
                 quoi = f"Carte {cartouche} classée" if cartouche else (objet or "Décision au registre")
             evenements_hors_deleg.append(
                 {
+                    "cle": f"rail:registre:{eid or dt.isoformat(timespec='seconds')}",
                     "quand": _formater_quand_rail(dt, d.maintenant),
                     "quoi": _tronquer(quoi, _RAIL_QUOI_MAX),
                     "classe": "erreur" if est_echec else "passe",
@@ -2456,6 +2643,7 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
         else:
             evenements_hors_deleg.append(
                 {
+                    "cle": f"rail:registre:{eid or dt.isoformat(timespec='seconds')}",
                     "quand": _formater_quand_rail(dt, d.maintenant),
                     "quoi": _tronquer(objet or f"Registre : {type_e}", _RAIL_QUOI_MAX),
                     "classe": "passe",
@@ -2473,6 +2661,7 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
         if dt is None or dt < fenetre_debut or dt > fenetre_fin:
             continue
         type_o = str(o.get("type") or "")
+        oid = str(o.get("id") or "")
         est_err = statut in {"erreur", "interrompu"}
         if type_o == "ancrer" and not est_err:
             # Évite le doublon si l'entrée d'ancrage est déjà au registre dans les 2 minutes
@@ -2500,6 +2689,7 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
 
         evenements_hors_deleg.append(
             {
+                "cle": f"rail:ordre:{oid or dt.isoformat(timespec='seconds')}",
                 "quand": _formater_quand_rail(dt, d.maintenant),
                 "quoi": _tronquer(quoi, _RAIL_QUOI_MAX),
                 "classe": "erreur" if est_err else "passe",
@@ -2516,8 +2706,10 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
     deleg_crans: list[dict[str, Any]] = []
     for dl in toutes_deleg_rail:
         dt = dl["dt"]
+        nom_dl = str(dl.get("nom") or dt.isoformat(timespec="seconds"))
         deleg_crans.append(
             {
+                "cle": f"rail:delegation:{nom_dl}",
                 "quand": _formater_quand_rail(dt, d.maintenant),
                 "quoi": _formater_cran_delegation(dl),
                 "classe": "erreur" if dl.get("ok") is False else "passe",
@@ -2560,6 +2752,7 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
         station_now = None
 
     point_maintenant = {
+        "cle": "rail:maintenant",
         "quand": d.maintenant.strftime("%H:%M"),
         "quoi": _tronquer(quoi_now, _RAIL_QUOI_MAX),
         "classe": "maintenant",
@@ -2623,9 +2816,14 @@ def rail(cfg: Config, *, maintenant: datetime | None = None) -> list[dict[str, A
     return _construire_rail(_collecter_donnees(cfg, maintenant))
 
 
-def vue(cfg: Config, *, maintenant: datetime | None = None) -> dict[str, Any]:
+def vue(
+    cfg: Config,
+    *,
+    maintenant: datetime | None = None,
+    enregistrer_lien: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
     """Agrège en une passe la vue complète du Trône v0.2 (stations, flux, arbitre, rail)."""
-    d = _collecter_donnees(cfg, maintenant)
+    d = _collecter_donnees(cfg, maintenant, enregistrer_lien=enregistrer_lien)
     sts = _construire_stations(d)
     fl = _construire_flux(d)
     arb = _construire_arbitre(d)
@@ -2652,8 +2850,14 @@ def vue(cfg: Config, *, maintenant: datetime | None = None) -> dict[str, Any]:
 class _ModuleVue(type(sys)):
     """Permet d'appeler `trone.noyau.vue(cfg)` même si le sous-module porte le même nom."""
 
-    def __call__(self, cfg: Config, *, maintenant: datetime | None = None) -> dict[str, Any]:
-        return vue(cfg, maintenant=maintenant)
+    def __call__(
+        self,
+        cfg: Config,
+        *,
+        maintenant: datetime | None = None,
+        enregistrer_lien: Callable[[str], str | None] | None = None,
+    ) -> dict[str, Any]:
+        return vue(cfg, maintenant=maintenant, enregistrer_lien=enregistrer_lien)
 
 
 sys.modules[__name__].__class__ = _ModuleVue

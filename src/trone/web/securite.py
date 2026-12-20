@@ -86,6 +86,7 @@ def _doit_no_store(path: str) -> bool:
         or path.startswith("/api/")
         or path.startswith("/actions/")
         or path.startswith("/fragments/")
+        or path.startswith("/sortie/")
     )
 
 
@@ -224,6 +225,10 @@ class SecuriteMiddleware:
                 return
             if path.startswith("/fragments/") and sec_fetch_site is not None and sec_fetch_site != "same-origin":
                 resp = _erreur_json(403, "SEC_FETCH_SITE_REFUSE", "Requête fragment cross-site refusée.")
+                await resp(scope, receive, send)
+                return
+            if path.startswith("/sortie/") and sec_fetch_site is not None and sec_fetch_site not in {"same-origin", "none"}:
+                resp = _erreur_json(403, "SEC_FETCH_SITE_REFUSE", "Redirection externe cross-site refusée.")
                 await resp(scope, receive, send)
                 return
 

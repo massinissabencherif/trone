@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +26,7 @@ from ._outils import (
     valider_ident,
     verrou_exclusif,
 )
-from .archives import verifier_depot_git_registre
+from .archives import lire_registre_cache, verifier_depot_git_registre
 from .config import Config
 from .erreurs import ErreurTrone
 from .experiences import champion_actuel, est_sha40, lire_experience, lister_experiences
@@ -38,6 +41,36 @@ from .signature import (
 
 MOTIF_MAX = 500
 _RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_COLLECTE_PARTAGEE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "trone_approbations_collecte_partagee", default=None
+)
+
+
+@contextmanager
+def avec_collecte_partagee(
+    *,
+    experiences: list[dict[str, Any]],
+    avertissements_exp: list[str],
+    entrees_registre: list[dict[str, Any]],
+    err_registre: list[str],
+    champions_cache: dict[str, dict[str, Any] | None],
+    champions_erreurs: dict[str, str],
+) -> Iterator[None]:
+    """Partage les lectures déjà effectuées durant une même requête `/api/vue`."""
+    jeton = _COLLECTE_PARTAGEE.set(
+        {
+            "experiences": experiences,
+            "avertissements_exp": avertissements_exp,
+            "entrees_registre": entrees_registre,
+            "err_registre": err_registre,
+            "champions_cache": champions_cache,
+            "champions_erreurs": champions_erreurs,
+        }
+    )
+    try:
+        yield
+    finally:
+        _COLLECTE_PARTAGEE.reset(jeton)
 
 
 @dataclass(frozen=True)
@@ -83,11 +116,10 @@ def _prefixe_echec(ident: str) -> str:
 def _lire_entrees_registre_sur(cfg: Config) -> tuple[list[dict[str, Any]], list[str]]:
     if not cfg.archives.is_dir():
         return [], [f"Dépôt Archives introuvable : {cfg.archives}"]
-    registre = Registre(cfg.registre_chemin)
-    try:
-        return registre.entrees(), []
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        return [], [f"Registre des Archives illisible : {exc}"]
+    entrees, _err_verif, err_lect, _octets = lire_registre_cache(cfg.registre_chemin, verifier=False)
+    if err_lect is not None:
+        return [], [f"Registre des Archives illisible : {err_lect}"]
+    return entrees, []
 
 
 def _decisions_du_registre(
@@ -173,8 +205,19 @@ def _valider_experience_pour_promotion(
 
 def file_approbation_avec_avertissements(cfg: Config) -> tuple[list[Carte], list[str]]:
     """Construit la file d'approbation triée et retourne aussi les avertissements visibles."""
-    experiences, avertissements_exp = lister_experiences(cfg)
-    entrees, err_reg = _lire_entrees_registre_sur(cfg)
+    partage = _COLLECTE_PARTAGEE.get()
+    if partage is not None:
+        experiences = partage["experiences"]
+        avertissements_exp = partage["avertissements_exp"]
+        entrees = partage["entrees_registre"]
+        err_reg = partage["err_registre"]
+        champions_cache: dict[str, dict[str, Any] | None] = partage["champions_cache"]
+        champions_erreurs: dict[str, str] = partage["champions_erreurs"]
+    else:
+        experiences, avertissements_exp = lister_experiences(cfg)
+        entrees, err_reg = _lire_entrees_registre_sur(cfg)
+        champions_cache = {}
+        champions_erreurs = {}
     avertissements: list[str] = list(avertissements_exp) + list(err_reg)
     if err_reg:
         # Impossible de savoir quelles décisions ont déjà été prises : aucune carte promouvable
@@ -182,8 +225,6 @@ def file_approbation_avec_avertissements(cfg: Config) -> tuple[list[Carte], list
 
     terminaux, echecs = _decisions_du_registre(entrees)
 
-    champions_cache: dict[str, dict[str, Any] | None] = {}
-    champions_erreurs: dict[str, str] = {}
     brutes: list[dict[str, Any]] = []
 
     for exp in experiences:

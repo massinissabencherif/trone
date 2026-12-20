@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,20 @@ from .config import Config
 from .erreurs import ErreurTrone
 
 _RE_SHA40 = re.compile(r"^[0-9a-f]{40}$")
+_CACHE_EXP_MAX = 512
+_LOCK_CACHE_EXP = threading.Lock()
+_CACHE_EXP: dict[
+    Path,
+    tuple[tuple[int, int, int], tuple[int, int, int] | None, dict[str, Any]],
+] = {}
+
+
+def _stat_clef(chemin: Path) -> tuple[int, int, int] | None:
+    try:
+        st = chemin.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
 def est_sha40(valeur: Any) -> bool:
@@ -26,8 +41,23 @@ def est_sha40(valeur: Any) -> bool:
 
 def _charger_dossier_experience(dossier: Path) -> dict[str, Any]:
     fichier_exp = dossier / "experience.json"
-    if not fichier_exp.is_file():
+    cle_exp = _stat_clef(fichier_exp)
+    if cle_exp is None or not fichier_exp.is_file():
         raise ValueError("experience.json absent")
+
+    fichier_verdict = dossier / "verdict.json"
+    cle_verdict = _stat_clef(fichier_verdict) if fichier_verdict.is_file() else None
+
+    try:
+        cle_dossier = dossier.resolve()
+    except OSError:
+        cle_dossier = dossier
+
+    with _LOCK_CACHE_EXP:
+        en_cache = _CACHE_EXP.get(cle_dossier)
+        if en_cache is not None and en_cache[0] == cle_exp and en_cache[1] == cle_verdict:
+            return dict(en_cache[2])
+
     meta = json.loads(fichier_exp.read_text(encoding="utf-8"))
     if not isinstance(meta, dict):
         raise ValueError("experience.json n'est pas un objet JSON")
@@ -39,8 +69,7 @@ def _charger_dossier_experience(dossier: Path) -> dict[str, Any]:
         )
 
     verdict: dict[str, Any] = {}
-    fichier_verdict = dossier / "verdict.json"
-    if fichier_verdict.is_file():
+    if cle_verdict is not None:
         brut_verdict = json.loads(fichier_verdict.read_text(encoding="utf-8"))
         if not isinstance(brut_verdict, dict):
             raise ValueError("verdict.json n'est pas un objet JSON")
@@ -51,6 +80,12 @@ def _charger_dossier_experience(dossier: Path) -> dict[str, Any]:
     resultat["verdict"] = verdict
     resultat["decision"] = verdict.get("decision")
     resultat["dossier"] = str(dossier)
+
+    with _LOCK_CACHE_EXP:
+        if len(_CACHE_EXP) >= _CACHE_EXP_MAX and cle_dossier not in _CACHE_EXP:
+            _CACHE_EXP.pop(next(iter(_CACHE_EXP)))
+        _CACHE_EXP[cle_dossier] = (cle_exp, cle_verdict, dict(resultat))
+
     return resultat
 
 

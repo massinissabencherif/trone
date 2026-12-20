@@ -583,3 +583,47 @@ def test_enregistrer_echec_preserve_etat_pre_indexe_de_l_index_reel(
     assert int(git(archives_dir, "rev-list", "--count", "HEAD").stdout.strip()) == nb_commits_avant
 
 
+def test_etat_archives_lecture_pure_ne_supprime_pas_marqueur_envoi(
+    env_trone: dict[str, Any],
+) -> None:
+    """Correction 1 : etat_archives() ne supprime jamais le marqueur d'envoi ; seules les mutations le nettoient."""
+    import json
+
+    cfg = env_trone["cfg"]
+    archives_dir: Path = env_trone["archives"]
+
+    # Place un marqueur d'envoi obsolète alors que upstream est configuré et 0 commit en avance
+    marqueur = cfg.dossier_trone / "archives-envoi-attente.json"
+    marqueur.parent.mkdir(parents=True, exist_ok=True)
+    contenu_marqueur = json.dumps(
+        {
+            "archives": str(archives_dir.resolve()),
+            "commit": git(archives_dir, "rev-parse", "HEAD").stdout.strip(),
+            "ts_utc": "2026-12-18T10:00:00Z",
+            "erreur": "ancien échec réseau",
+        }
+    )
+    marqueur.write_text(contenu_marqueur, encoding="utf-8")
+
+    # 1. etat_archives() est strictement en lecture pure : ne supprime ni ne modifie le marqueur
+    etat = etat_archives(cfg)
+    assert marqueur.is_file()
+    assert marqueur.read_text(encoding="utf-8") == contenu_marqueur
+    assert etat["upstream_configure"] is True
+    assert etat["commits_en_avance"] == 0
+    assert etat["envoi_en_attente"] is False
+
+    # 2. La mutation enregistrer() nettoie le marqueur obsolète même s'il n'y a rien à commiter
+    with pytest.raises(ErreurTrone) as exc:
+        enregistrer(cfg)
+    assert exc.value.code == "RIEN_A_ENREGISTRER"
+    assert not marqueur.exists()
+
+    # 3. Même nettoyage via envoyer()
+    marqueur.write_text(contenu_marqueur, encoding="utf-8")
+    res_env = envoyer(cfg)
+    assert res_env["envoye"] is True
+    assert not marqueur.exists()
+
+
+

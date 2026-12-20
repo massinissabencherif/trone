@@ -92,12 +92,13 @@
           <ul class="liste-compacte">
             {% for item in veille_affichage.articles[:10] %}
               <li>
-                {% if item.url %}
-                  <a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.titre }}</a>
-                {% else %}
-                  <span>{{ item.titre }}</span>
-                {% endif %}
+                <span>{{ item.titre }}</span>
                 {% if item.source %}<span class="carte-meta"> · {{ item.source }}</span>{% endif %}
+                {% if item.url_ouverture and item.domaine %}
+                  <span class="carte-meta"> · <a href="{{ item.url_ouverture }}" target="_blank" rel="noopener">{{ item.domaine }}</a></span>
+                {% elif item.domaine %}
+                  <span class="carte-meta"> · {{ item.domaine }}</span>
+                {% endif %}
               </li>
             {% endfor %}
           </ul>

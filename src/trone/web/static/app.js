@@ -2,6 +2,7 @@
 
 /* Trône de la Forge v0.2 — phrase-instrument, anneau, lentilles, rail, palette ⌘K.
  * Aucun HTML brut injecté (DOM construit exclusivement via textContent / createElement).
+ * Aucun style en ligne (placement par CSSStyleSheet / adoptedStyleSheets et attributs SVG).
  */
 (function () {
   // Configuration sécurisée htmx (section 7)
@@ -23,6 +24,8 @@
 
   const $ = (sel) => document.querySelector(sel);
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const RE_STATION_ID = /^[a-z0-9-]+$/;
+  const RE_URL_SORTIE_VEILLE = /^\/sortie\/veille\/[0-9a-f]{16}$/;
   const MOUVEMENT_REDUIT = () =>
     Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
@@ -37,6 +40,7 @@
   function h(tag, attrs = {}, ...enfants) {
     const el = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
+      if (k.toLowerCase() === "style") continue;
       if (k === "class") el.className = v;
       else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
       else if (v !== null && v !== undefined && v !== false) el.setAttribute(k, v === true ? "" : String(v));
@@ -52,9 +56,43 @@
   function svgEl(tag, attrs = {}) {
     const el = document.createElementNS(SVG_NS, tag);
     for (const [k, v] of Object.entries(attrs)) {
+      if (k.toLowerCase() === "style") continue;
       el.setAttribute(k, String(v));
     }
     return el;
+  }
+
+  function trouverParDataset(conteneur, selecteur, prop, valeur) {
+    if (!conteneur || valeur === null || valeur === undefined || valeur === "") return null;
+    const liste = conteneur.querySelectorAll(selecteur);
+    for (const el of liste) {
+      if (el.dataset && el.dataset[prop] === valeur) return el;
+    }
+    return null;
+  }
+
+  function cleSegment(seg) {
+    if (!seg) return "";
+    if (typeof seg.cle === "string" && seg.cle) return seg.cle;
+    return `${seg.station || ""}:${seg.type || "information"}`;
+  }
+
+  function cleRail(ev) {
+    if (!ev) return "";
+    if (typeof ev.cle === "string" && ev.cle) return ev.cle;
+    if (ev.classe === "maintenant") return "rail:maintenant";
+    return `rail:${ev.classe || ""}:${ev.station || ""}:${ev.ts || ev.quoi || ""}`;
+  }
+
+  function cleItem(item) {
+    if (!item) return "item";
+    if (item.id) return `id:${item.id}`;
+    const t = (item.meta && item.meta.type) || "";
+    return `txt:${t}:${item.quoi || ""}`;
+  }
+
+  function cleGeste(geste, prefixe) {
+    return `${prefixe}:${geste.action || ""}:${geste.url || ""}:${geste.libelle || ""}`;
   }
 
   function glyphe(etat) {
@@ -74,24 +112,91 @@
     return g;
   }
 
-  // ── État client ──────────────────────────────────────────────────────────────
+  // ── Feuille CSS construite (compatible CSP sans aucun style en ligne) ────────
+  let feuillePlacement = null;
+  let reglesStationsCss = "";
+  let regleLentilleCss = "";
+
+  function majFeuillePlacement() {
+    if (typeof CSSStyleSheet !== "function" || !("adoptedStyleSheets" in document)) {
+      return;
+    }
+    if (!feuillePlacement) {
+      feuillePlacement = new CSSStyleSheet();
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, feuillePlacement];
+    }
+    feuillePlacement.replaceSync(`${reglesStationsCss}\n${regleLentilleCss}`);
+  }
+
+  // ── État client centralisé ───────────────────────────────────────────────────
   let vueCourante = null;
-  let ouverte = null;
-  let porteOuverte = null;
+  let ouverte = null; // Clé métier station (ex. "banc")
+  let porteOuverte = null; // Clé métier segment (ex. "banc:decision")
   let declencheur = null;
+  let declencheurStationId = null;
   let positions = {};
   let requetesTouchIdEnCours = 0;
   let minuteurAvis = null;
   let cartesInitialisees = false;
   const cartesConnues = new Set();
 
+  // État unique centralisé pour les gestes forts (maintien 350 ms)
+  let gesteFortActif = null;
+  let compteurGesteFort = 0;
+
+  // Verrou et génération pour les rafraîchissements /api/vue (un seul en vol)
+  let controleurRafraichissement = null;
+  let generationRafraichissement = 0;
+  let generationAppliquee = 0;
+
+  function estGesteFortEnCours() {
+    return gesteFortActif !== null;
+  }
+
+  function annulerGesteFort() {
+    if (!gesteFortActif) return;
+    const actif = gesteFortActif;
+    gesteFortActif = null;
+    clearTimeout(actif.timer);
+    if (actif.bouton) {
+      actif.bouton.classList.remove("tient");
+    }
+  }
+
+  function annulerRafraichissementEnCours() {
+    generationRafraichissement += 1;
+    if (controleurRafraichissement !== null) {
+      const ancien = controleurRafraichissement;
+      controleurRafraichissement = null;
+      ancien.abort();
+    }
+  }
+
+  // Annulation défensive de tout geste fort en cas de perte de focus/visibilité/pointeur
+  window.addEventListener("blur", annulerGesteFort);
+  window.addEventListener("pagehide", annulerGesteFort);
+  window.addEventListener("pointercancel", annulerGesteFort);
+  window.addEventListener("pointerup", (e) => {
+    if (
+      gesteFortActif &&
+      gesteFortActif.source === "pointer" &&
+      (gesteFortActif.pointerId === null || e.pointerId === gesteFortActif.pointerId)
+    ) {
+      annulerGesteFort();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) annulerGesteFort();
+  });
+
   // ── API JSON protégée (X-Trone-CSRF + same-origin) ───────────────────────────
-  async function apiRequete(url, { method = "GET", body = null, touchId = false } = {}) {
+  async function apiRequete(url, { method = "GET", body = null, touchId = false, signal = undefined } = {}) {
     const headers = {};
     if (CSRF) headers["X-Trone-CSRF"] = CSRF;
     if (body !== null) headers["Content-Type"] = "application/json";
 
     if (touchId) {
+      annulerRafraichissementEnCours();
       requetesTouchIdEnCours += 1;
       majBandeauTouchId();
     }
@@ -101,6 +206,7 @@
         headers,
         body: body !== null ? JSON.stringify(body) : undefined,
         credentials: "same-origin",
+        signal,
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -244,17 +350,19 @@
         await apiRequete(geste.url, { method: "PATCH", body: geste.payload || {} });
         avis("Idée mise à jour.");
       }
-      await rafraichirVue();
+      await rafraichirVue({ forcer: true });
     } catch (err) {
       avis(err.message);
-      await rafraichirVue();
+      await rafraichirVue({ forcer: true });
     } finally {
-      if (bouton) bouton.disabled = false;
+      if (bouton && document.contains(bouton)) bouton.disabled = false;
     }
   }
 
-  /* Geste fort : maintenir 350 ms, puis appel protégé Touch ID ; geste simple : 1 clic */
-  function gesteBouton(geste) {
+  /* Geste fort : maintenir 350 ms sans interruption sur le même bouton connecté (isTrusted exigé) ;
+   * geste simple : 1 clic fiable (isTrusted exigé).
+   */
+  function gesteBouton(geste, focusCle = "") {
     const fort = Boolean(geste.fort);
     const b = h(
       "button",
@@ -263,50 +371,134 @@
         class: "geste" + (fort ? " fort" : ""),
         title: fort ? "Maintenir 350 ms pour confirmer, puis Touch ID" : null,
         "aria-describedby": fort ? "indice-fort" : null,
+        "data-focus-cle": focusCle || cleGeste(geste, "geste"),
       },
       h("span", {}, geste.libelle)
     );
     if (!fort) {
-      b.addEventListener("click", () => executerGeste(geste, b));
+      b.addEventListener("click", (e) => {
+        if (!e || !e.isTrusted) return;
+        if (b.disabled || !b.isConnected || !document.contains(b)) return;
+        executerGeste(geste, b);
+      });
       return b;
     }
-    let timer = null;
+
     const debut = (e) => {
-      if (b.disabled) return;
-      if (e.type === "keydown") {
+      if (!e || !e.isTrusted) return;
+      if (b.disabled || !b.isConnected || !document.contains(b)) return;
+      if (requetesTouchIdEnCours > 0 || document.hidden) return;
+      if (e.type === "pointerdown") {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+      } else if (e.type === "keydown") {
         if (e.repeat || (e.key !== "Enter" && e.key !== " ")) return;
         e.preventDefault();
+      } else {
+        return;
       }
+
+      annulerGesteFort();
+      annulerRafraichissementEnCours();
+
+      const jeton = ++compteurGesteFort;
+      const pointerId = e.type === "pointerdown" && typeof e.pointerId === "number" ? e.pointerId : null;
+
       b.classList.add("tient");
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        b.classList.remove("tient");
-        timer = null;
-        executerGeste(geste, b);
+      const timer = setTimeout(() => {
+        if (!gesteFortActif || gesteFortActif.jeton !== jeton) return;
+        if (gesteFortActif.bouton !== b) {
+          annulerGesteFort();
+          return;
+        }
+        if (!b.isConnected || !document.contains(b) || b.disabled || document.hidden) {
+          annulerGesteFort();
+          return;
+        }
+        const gesteValide = gesteFortActif.geste;
+        annulerGesteFort();
+        executerGeste(gesteValide, b);
       }, 350);
+
+      gesteFortActif = {
+        bouton: b,
+        geste,
+        timer,
+        jeton,
+        source: e.type === "pointerdown" ? "pointer" : "keyboard",
+        pointerId,
+        key: e.type === "keydown" ? e.key : null,
+      };
     };
-    const fin = () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
+
+    const fin = (e) => {
+      if (!gesteFortActif || gesteFortActif.bouton !== b) return;
+      if (
+        e &&
+        e.type === "keyup" &&
+        gesteFortActif.source === "keyboard" &&
+        gesteFortActif.key !== null &&
+        e.key !== gesteFortActif.key
+      ) {
+        return;
       }
-      b.classList.remove("tient");
+      if (
+        e &&
+        e.type === "pointerup" &&
+        gesteFortActif.source === "pointer" &&
+        gesteFortActif.pointerId !== null &&
+        typeof e.pointerId === "number" &&
+        e.pointerId !== gesteFortActif.pointerId
+      ) {
+        return;
+      }
+      annulerGesteFort();
     };
+
     b.addEventListener("pointerdown", debut);
     b.addEventListener("keydown", debut);
-    ["pointerup", "pointerleave", "pointercancel", "keyup", "blur"].forEach((ev) => b.addEventListener(ev, fin));
+    b.addEventListener("click", (e) => {
+      // Un clic synthétique ou simple ne doit jamais déclencher un geste fort
+      e.preventDefault();
+    });
+    ["pointerup", "pointerleave", "pointercancel", "keyup", "blur"].forEach((ev) =>
+      b.addEventListener(ev, fin)
+    );
     return b;
   }
 
-  function ligneItem(item, { maxGestes = 3 } = {}) {
+  function ligneItem(item, { maxGestes = 3, prefixeFocus = "item" } = {}) {
     const meta = item.meta || {};
-    const quoiEl = meta.url_externe
-      ? h("a", { class: "lien-externe quoi", href: meta.url_externe, target: "_blank", rel: "noopener noreferrer" }, item.quoi)
-      : h("span", { class: "quoi" }, item.quoi);
-    const listeGestes = Array.isArray(item.gestes) && item.gestes.length ? item.gestes.slice(0, maxGestes) : item.geste ? [item.geste] : [];
-    const actionsEl = listeGestes.length
-      ? h("span", { class: "actions-ligne" }, ...listeGestes.map((g) => gesteBouton(g)))
-      : null;
+    const baseCle = `${prefixeFocus}:${cleItem(item)}`;
+    // Aucune URL externe issue de la veille n'est injectée dans href :
+    // seul le chemin interne validé `/sortie/veille/<hex16>` est autorisé, avec domaine affiché en texte.
+    const quoiEl = h("span", { class: "quoi" }, item.quoi);
+    const listeGestes =
+      Array.isArray(item.gestes) && item.gestes.length
+        ? item.gestes.slice(0, maxGestes)
+        : item.geste
+          ? [item.geste]
+          : [];
+    const actionsEnfants = listeGestes.map((g) => gesteBouton(g, cleGeste(g, baseCle)));
+
+    const urlOuverture = typeof meta.url_ouverture === "string" ? meta.url_ouverture : "";
+    const domaine = typeof meta.domaine === "string" ? meta.domaine : "";
+    if (RE_URL_SORTIE_VEILLE.test(urlOuverture) && domaine) {
+      actionsEnfants.push(
+        h(
+          "a",
+          {
+            class: "lien-externe",
+            href: urlOuverture,
+            target: "_blank",
+            rel: "noopener",
+            "data-focus-cle": `${baseCle}:sortie:${urlOuverture}`,
+          },
+          domaine
+        )
+      );
+    }
+
+    const actionsEl = actionsEnfants.length ? h("span", { class: "actions-ligne" }, ...actionsEnfants) : null;
     return h(
       "li",
       {},
@@ -329,23 +521,28 @@
   function rendrePhrase(d) {
     const p = $("#phrase");
     if (!p) return;
-    const focusEtaitPorte = document.activeElement && document.activeElement.classList.contains("porte");
-    const indexFocus = focusEtaitPorte ? Number(document.activeElement.dataset.segmentIndex) : null;
+    const ap = $("#apercu");
+    const actif = document.activeElement;
+    const cleFocusPorte = actif && actif.classList.contains("porte") ? actif.dataset.segmentCle || null : null;
+    const cleFocusApercu = actif && ap && ap.contains(actif) ? actif.dataset.focusCle || null : null;
 
+    annulerGesteFort();
     p.replaceChildren();
     const segs = (d.arbitre && d.arbitre.segments) || [];
     segs.forEach((seg, i) => {
-      const estOuverte = porteOuverte === i;
+      const cle = cleSegment(seg);
+      const estOuverte = porteOuverte !== null && porteOuverte === cle;
       const b = h(
         "button",
         {
           type: "button",
           class: "porte" + (seg.type === "blocage" ? " alerte" : ""),
-          "data-segment-index": i,
+          "data-segment-cle": cle,
+          "data-segment-type": seg.type || "information",
           "data-station": seg.station,
           "aria-expanded": String(estOuverte),
           "aria-controls": "apercu",
-          onclick: () => basculerPorte(i, b),
+          onclick: () => basculerPorte(cle, b),
           onmouseenter: () => surligner(seg),
           onmouseleave: () => {
             if (porteOuverte === null && !ouverte) surligner(null);
@@ -370,16 +567,20 @@
     }
 
     if (porteOuverte !== null) {
-      if (porteOuverte < segs.length) {
-        remplirApercu(segs[porteOuverte]);
-        surligner(segs[porteOuverte]);
+      const segOuvert = segs.find((s) => cleSegment(s) === porteOuverte) || null;
+      if (segOuvert) {
+        remplirApercu(segOuvert);
+        surligner(segOuvert);
       } else {
         fermerPorte(false);
       }
     }
-    if (indexFocus !== null && indexFocus < segs.length) {
-      const btn = p.querySelector(`.porte[data-segment-index="${indexFocus}"]`);
+    if (cleFocusPorte) {
+      const btn = trouverParDataset(p, ".porte", "segmentCle", cleFocusPorte);
       if (btn) btn.focus();
+    } else if (cleFocusApercu && ap && !ap.hidden) {
+      const cible = trouverParDataset(ap, "[data-focus-cle]", "focusCle", cleFocusApercu);
+      if (cible) cible.focus();
     }
   }
 
@@ -388,9 +589,13 @@
     if (!ap || !vueCourante) return;
     const st = vueCourante.stations[seg.station];
     if (!st) return;
-    const enfants = (st.items || []).slice(0, 4).map((it) => ligneItem(it, { maxGestes: 2 }));
+    const pref = `apercu:${seg.station}`;
+    annulerGesteFort();
+    const enfants = (st.items || []).slice(0, 4).map((it) => ligneItem(it, { maxGestes: 2, prefixeFocus: pref }));
     if (st.geste) {
-      enfants.push(h("li", {}, h("span", { class: "quoi" }, st.nom), gesteBouton(st.geste)));
+      enfants.push(
+        h("li", {}, h("span", { class: "quoi" }, st.nom), gesteBouton(st.geste, cleGeste(st.geste, `${pref}:station`)))
+      );
     }
     if (!enfants.length) {
       enfants.push(h("li", {}, h("span", { class: "detail" }, "Rien à afficher ici pour l'instant.")));
@@ -399,41 +604,47 @@
     ap.hidden = false;
   }
 
-  function basculerPorte(i, bouton) {
-    if (!vueCourante) return;
-    if (porteOuverte === i) {
+  function basculerPorte(cle, bouton) {
+    if (!vueCourante || !cle) return;
+    if (porteOuverte === cle) {
       fermerPorte(false);
       return;
     }
     fermerLentille(false);
     fermerPorte(false);
-    porteOuverte = i;
-    bouton.setAttribute("aria-expanded", "true");
-    const seg = vueCourante.arbitre.segments[i];
+    const segs = (vueCourante.arbitre && vueCourante.arbitre.segments) || [];
+    const seg = segs.find((s) => cleSegment(s) === cle);
     if (!seg) return;
+    porteOuverte = cle;
+    if (bouton) bouton.setAttribute("aria-expanded", "true");
     surligner(seg);
     remplirApercu(seg);
   }
 
   function fermerPorte(rendreFocus = false) {
-    const ancienne = porteOuverte;
+    annulerGesteFort();
+    const ancienneCle = porteOuverte;
     porteOuverte = null;
     const ap = $("#apercu");
-    if (ap) ap.hidden = true;
+    if (ap) {
+      ap.hidden = true;
+      ap.replaceChildren();
+    }
     document.querySelectorAll(".porte").forEach((b) => b.setAttribute("aria-expanded", "false"));
     if (!ouverte) surligner(null);
-    if (rendreFocus && ancienne !== null) {
-      const btn = document.querySelector(`.porte[data-segment-index="${ancienne}"]`);
+    if (rendreFocus && ancienneCle !== null) {
+      const btn = trouverParDataset($("#phrase"), ".porte", "segmentCle", ancienneCle);
       if (btn) btn.focus();
     }
   }
 
   function majStationsEnPlace(d) {
     const ordre = d.ordre_stations || Object.keys(d.stations || {});
+    const conteneur = $("#stations");
     ordre.forEach((id, i) => {
       const st = d.stations[id];
       if (!st) return;
-      const div = document.querySelector(`.station[data-id="${id}"]`);
+      const div = trouverParDataset(conteneur, ".station", "id", id);
       if (!div) return;
       div.dataset.etat = st.etat;
       const bouton = div.querySelector("button");
@@ -444,7 +655,12 @@
       bouton.setAttribute("aria-keyshortcuts", String(i + 1));
       bouton.replaceChildren(
         glyphe(st.etat),
-        h("span", { class: "nom" }, st.nom, compteur ? h("span", { class: "compteur" + (st.erreur ? " alerte" : "") }, compteur) : null),
+        h(
+          "span",
+          { class: "nom" },
+          st.nom,
+          compteur ? h("span", { class: "compteur" + (st.erreur ? " alerte" : "") }, compteur) : null
+        ),
         h("span", { class: "ligne" }, st.ligne)
       );
     });
@@ -456,12 +672,12 @@
     const svg = $("#anneau");
     if (!sc || !svg) return;
     svg.replaceChildren();
-    const ordre = (vueCourante && vueCourante.ordre_stations) || Array.from(document.querySelectorAll(".station")).map((e) => e.dataset.id);
+    const ordre =
+      (vueCourante && vueCourante.ordre_stations) ||
+      Array.from(document.querySelectorAll(".station")).map((e) => e.dataset.id);
     if (window.innerWidth <= 820) {
-      document.querySelectorAll(".station").forEach((el) => {
-        el.style.left = "";
-        el.style.top = "";
-      });
+      reglesStationsCss = "";
+      majFeuillePlacement();
       return;
     }
     const r = sc.getBoundingClientRect();
@@ -473,17 +689,21 @@
     svg.setAttribute("viewBox", `0 0 ${r.width} ${r.height}`);
     svg.append(svgEl("ellipse", { class: "orbite", cx, cy, rx, ry }));
 
+    const regles = [];
     ordre.forEach((id, i) => {
+      if (!RE_STATION_ID.test(id)) return;
       const a = -Math.PI / 2 + (i * 2 * Math.PI) / ordre.length;
-      positions[id] = { a, x: cx + rx * Math.cos(a), y: cy + ry * Math.sin(a) };
-      const el = document.querySelector(`.station[data-id="${id}"]`);
-      if (el) {
-        el.style.left = positions[id].x + "px";
-        el.style.top = positions[id].y + "px";
+      const x = cx + rx * Math.cos(a);
+      const y = cy + ry * Math.sin(a);
+      positions[id] = { a, x, y };
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        regles.push(`.station[data-id="${id}"] { --station-x: ${x.toFixed(1)}px; --station-y: ${y.toFixed(1)}px; }`);
       }
     });
+    reglesStationsCss = regles.join("\n");
+    majFeuillePlacement();
 
-    // Flux réels : un arc par couple (source -> cible), point animé GPU
+    // Flux réels : un arc par couple (source -> cible), point animé par attributs SVG (<animateMotion>)
     const flux = (vueCourante && vueCourante.flux) || [];
     const reduit = MOUVEMENT_REDUIT();
     flux.forEach(([de, a], k) => {
@@ -491,18 +711,17 @@
       const p1 = positions[a];
       if (!p0 || !p1) return;
       const balayage = (p1.a - p0.a + 2 * Math.PI) % (2 * Math.PI) < Math.PI ? 1 : 0;
-      const chemin = `M${p0.x},${p0.y} A${rx},${ry} 0 0 ${balayage} ${p1.x},${p1.y}`;
+      const chemin = `M${p0.x.toFixed(1)},${p0.y.toFixed(1)} A${rx.toFixed(1)},${ry.toFixed(1)} 0 0 ${balayage} ${p1.x.toFixed(1)},${p1.y.toFixed(1)}`;
       svg.append(svgEl("path", { class: "flux", d: chemin }));
       if (!reduit) {
         const point = svgEl("circle", { class: "flux-point", r: 2.5 });
-        point.style.offsetPath = `path("${chemin}")`;
-        if (typeof point.animate === "function") {
-          point.animate([{ offsetDistance: "0%" }, { offsetDistance: "100%" }], {
-            duration: 2600,
-            iterations: Infinity,
-            delay: k * 600,
-          });
-        }
+        const anim = svgEl("animateMotion", {
+          dur: "2.6s",
+          begin: `${(k * 0.6).toFixed(1)}s`,
+          repeatCount: "indefinite",
+          path: chemin,
+        });
+        point.append(anim);
         svg.append(point);
       }
     });
@@ -511,23 +730,28 @@
   function rendreRail(d) {
     const ol = $("#rail");
     if (!ol) return;
-    const focusStation = document.activeElement && document.activeElement.closest("#rail") ? document.activeElement.dataset.station : null;
+    const actif = document.activeElement;
+    const focusDansRail = Boolean(actif && ol.contains(actif));
+    const cleFocusRail = focusDansRail ? actif.dataset.railCle || null : null;
+
     const railItems = Array.isArray(d.rail) ? d.rail : [];
     ol.replaceChildren(
-      ...railItems.map((ev) =>
-        h(
+      ...railItems.map((ev) => {
+        const rCle = cleRail(ev);
+        return h(
           "li",
           { class: ev.classe },
           h(
             "button",
             {
               type: "button",
+              "data-rail-cle": rCle,
               "data-station": ev.station || "",
               "aria-current": ev.classe === "maintenant" ? "time" : null,
               onclick: () => {
                 if (ev.station) {
-                  const btn = document.querySelector(`.station[data-id="${ev.station}"] button`);
-                  ouvrirLentille(ev.station, btn);
+                  const stDiv = trouverParDataset($("#stations"), ".station", "id", ev.station);
+                  ouvrirLentille(ev.station, stDiv ? stDiv.querySelector("button") : null);
                 } else {
                   avis(ev.quoi);
                 }
@@ -536,10 +760,18 @@
             h("span", { class: "h" }, ev.quand),
             h("span", { class: "q" }, ev.quoi)
           )
-        )
-      )
+        );
+      })
     );
-    if (!focusStation) {
+
+    if (cleFocusRail) {
+      const btn = trouverParDataset(ol, "button", "railCle", cleFocusRail);
+      if (btn) {
+        btn.focus({ preventScroll: true });
+        return;
+      }
+    }
+    if (!focusDansRail) {
       const ici = ol.querySelector(".maintenant");
       if (ici) ol.scrollLeft = Math.max(0, ici.offsetLeft - ol.clientWidth / 2 + ici.offsetWidth / 2);
     }
@@ -570,7 +802,7 @@
             await apiRequete("/api/idees", { method: "POST", body: { texte } });
             champ.value = "";
             avis("Idée notée.");
-            await rafraichirVue();
+            await rafraichirVue({ forcer: true });
             if (onSucces) onSucces();
           } catch (err) {
             avis(err.message);
@@ -639,7 +871,7 @@
             if (inputChampion.value.trim()) params.champion = inputChampion.value.trim();
             const res = await apiRequete("/api/ordres", { method: "POST", body: { type: "banc", params } });
             avis(`Expérience lancée (${(res.ordre && res.ordre.id) || "Banc"}).`);
-            await rafraichirVue();
+            await rafraichirVue({ forcer: true });
             if (onSucces) onSucces();
           } catch (err) {
             avis(err.message);
@@ -672,7 +904,7 @@
           try {
             const res = await apiRequete("/api/ordres", { method: "POST", body: { type: "ancrer", params: { autorite: sel.value } } });
             avis(`Ancrage lancé (${(res.ordre && res.ordre.id) || "Archives"}).`);
-            await rafraichirVue();
+            await rafraichirVue({ forcer: true });
             if (onSucces) onSucces();
           } catch (err) {
             avis(err.message);
@@ -737,7 +969,7 @@
     try {
       const res = await apiRequete("/api/ordres", { method: "POST", body: { type: "veille", params: {} } });
       avis(`Veille lancée (${(res.ordre && res.ordre.id) || "Longue-vue"}).`);
-      await rafraichirVue();
+      await rafraichirVue({ forcer: true });
     } catch (err) {
       avis(err.message);
     }
@@ -748,7 +980,19 @@
       return h(
         "div",
         { class: "lentille-geste" },
-        h("button", { type: "button", class: "geste", onclick: lancerVeilleAvecConfirmation }, "Lancer la veille")
+        h(
+          "button",
+          {
+            type: "button",
+            class: "geste",
+            "data-focus-cle": "lentille:longue-vue:outil:veille",
+            onclick: (e) => {
+              if (!e || !e.isTrusted) return;
+              lancerVeilleAvecConfirmation();
+            },
+          },
+          "Lancer la veille"
+        )
       );
     }
     if (id === "atelier") {
@@ -773,16 +1017,17 @@
     return null;
   }
 
-  // ── Lentille : station ouverte sur place ─────────────────────────────────────
-  function construireListeItemsLentille(st) {
+  // ── Lentille : station ouverte sur place (clé métier = station id) ───────────
+  function construireListeItemsLentille(id, st) {
+    const pref = `lentille:${id}`;
     if (st.items && st.items.length) {
-      return h("ul", { class: "lentille-items" }, ...st.items.map((it) => ligneItem(it)));
+      return h("ul", { class: "lentille-items" }, ...st.items.map((it) => ligneItem(it, { prefixeFocus: pref })));
     }
     return h("p", { class: "vide lentille-items" }, "Rien ici pour l'instant.");
   }
 
   function ouvrirLentille(id, bouton) {
-    if (!vueCourante || !vueCourante.stations[id]) return;
+    if (!vueCourante || !vueCourante.stations[id] || !RE_STATION_ID.test(id)) return;
     if (ouverte === id) {
       fermerLentille(true);
       return;
@@ -790,7 +1035,9 @@
     fermerLentille(false);
     fermerPorte(false);
     ouverte = id;
-    declencheur = bouton || document.querySelector(`.station[data-id="${id}"] button`);
+    declencheurStationId = id;
+    const stDiv = trouverParDataset($("#stations"), ".station", "id", id);
+    declencheur = bouton || (stDiv ? stDiv.querySelector("button") : null);
     const st = vueCourante.stations[id];
 
     const aGesteFort =
@@ -802,14 +1049,32 @@
       { class: "lentille ouvre", role: "dialog", "aria-label": st.nom, tabindex: "-1", "data-station-id": id },
       h("h2", {}, st.nom),
       h("p", { class: "role" }, st.role),
-      construireListeItemsLentille(st),
-      st.geste ? h("div", { class: "lentille-geste lentille-geste-station" }, gesteBouton(st.geste)) : null,
+      construireListeItemsLentille(id, st),
+      st.geste
+        ? h(
+            "div",
+            { class: "lentille-geste lentille-geste-station" },
+            gesteBouton(st.geste, cleGeste(st.geste, `lentille:${id}:station`))
+          )
+        : null,
       outilsStation(id),
       h(
         "div",
         { class: "bas" },
-        h("span", { class: "lentille-etat" }, (LIBELLE_ETAT[st.etat] || st.etat) + (aGesteFort ? " · gestes forts : maintenir" : "")),
-        h("button", { type: "button", onclick: () => fermerLentille(true) }, "Fermer (Échap)")
+        h(
+          "span",
+          { class: "lentille-etat" },
+          (LIBELLE_ETAT[st.etat] || st.etat) + (aGesteFort ? " · gestes forts : maintenir" : "")
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            "data-focus-cle": `lentille:${id}:fermer`,
+            onclick: () => fermerLentille(true),
+          },
+          "Fermer (Échap)"
+        )
       )
     );
 
@@ -821,14 +1086,23 @@
       const x = Math.min(Math.max(p.x - W / 2, 16), r.width - W - 16);
       let y = p.y + 34;
       if (y + 280 > r.height) y = Math.max(16, p.y - 320);
-      l.style.left = x + "px";
-      l.style.top = y + "px";
-      l.style.setProperty("--ox", p.x - x + "px");
-      l.style.setProperty("--oy", y > p.y ? "0px" : "100%");
+      const ox = p.x - x;
+      const oy = y > p.y ? "0px" : "100%";
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(ox)) {
+        regleLentilleCss = `.lentille[data-station-id="${id}"] { --lentille-x: ${x.toFixed(1)}px; --lentille-y: ${y.toFixed(1)}px; --ox: ${ox.toFixed(1)}px; --oy: ${oy}; }`;
+      } else {
+        regleLentilleCss = "";
+      }
+      majFeuillePlacement();
       sc.append(l);
       $("#centre").classList.add("efface");
-    } else if (declencheur) {
-      declencheur.closest(".station").after(l);
+    } else {
+      regleLentilleCss = "";
+      majFeuillePlacement();
+      if (declencheur) {
+        const conteneurSt = declencheur.closest(".station");
+        if (conteneurSt) conteneurSt.after(l);
+      }
     }
     sc.classList.add("sourdine");
     document.querySelectorAll(".station").forEach((el) => el.classList.toggle("concernee", el.dataset.id === id));
@@ -839,37 +1113,79 @@
     if (!ouverte) return;
     const l = document.querySelector(".lentille");
     const st = d.stations && d.stations[ouverte];
-    if (!l || !st) return;
+    if (!l || !st) {
+      fermerLentille(false);
+      return;
+    }
     // Ne jamais écraser si l'utilisateur saisit dans un champ de la lentille
     const actif = document.activeElement;
     if (actif && l.contains(actif) && /^(INPUT|TEXTAREA|SELECT)$/.test(actif.tagName)) {
       return;
     }
+
+    const focusSurLentille = actif === l;
+    const cleFocusLentille = actif && l.contains(actif) ? actif.dataset.focusCle || null : null;
+
+    annulerGesteFort();
     const ancienItems = l.querySelector(".lentille-items");
     if (ancienItems) {
-      ancienItems.replaceWith(construireListeItemsLentille(st));
+      ancienItems.replaceWith(construireListeItemsLentille(ouverte, st));
     }
     const ancienGeste = l.querySelector(".lentille-geste-station");
     if (st.geste) {
-      const nouveau = h("div", { class: "lentille-geste lentille-geste-station" }, gesteBouton(st.geste));
+      const nouveau = h(
+        "div",
+        { class: "lentille-geste lentille-geste-station" },
+        gesteBouton(st.geste, cleGeste(st.geste, `lentille:${ouverte}:station`))
+      );
       if (ancienGeste) ancienGeste.replaceWith(nouveau);
       else l.querySelector(".lentille-items")?.after(nouveau);
     } else if (ancienGeste) {
       ancienGeste.remove();
     }
+
+    const etatSpan = l.querySelector(".lentille-etat");
+    if (etatSpan) {
+      const aGesteFort =
+        Boolean(st.geste && st.geste.fort) ||
+        (st.items || []).some((it) => (it.geste && it.geste.fort) || (it.gestes || []).some((g) => g.fort));
+      etatSpan.textContent =
+        (LIBELLE_ETAT[st.etat] || st.etat) + (aGesteFort ? " · gestes forts : maintenir" : "");
+    }
+
+    if (cleFocusLentille) {
+      const cible = trouverParDataset(l, "[data-focus-cle]", "focusCle", cleFocusLentille);
+      if (cible) cible.focus();
+      else l.focus();
+    } else if (focusSurLentille) {
+      l.focus();
+    }
   }
 
   function fermerLentille(rendreFocus = true) {
+    annulerGesteFort();
     const l = document.querySelector(".lentille");
     if (l) l.remove();
+    regleLentilleCss = "";
+    majFeuillePlacement();
     const centre = $("#centre");
     if (centre) centre.classList.remove("efface");
     const sc = $("#scene");
     if (sc && porteOuverte === null) sc.classList.remove("sourdine");
     const d = declencheur;
+    const sid = declencheurStationId;
     ouverte = null;
     declencheur = null;
-    if (rendreFocus && d && document.contains(d)) d.focus();
+    declencheurStationId = null;
+    if (rendreFocus) {
+      if (d && document.contains(d)) {
+        d.focus();
+      } else if (sid) {
+        const stDiv = trouverParDataset($("#stations"), ".station", "id", sid);
+        const btn = stDiv ? stDiv.querySelector("button") : null;
+        if (btn) btn.focus();
+      }
+    }
   }
 
   // ── Palette ⌘K : verbes, objets, feuille de route et panneaux d'action ───────
@@ -892,9 +1208,13 @@
     (d.ordre_stations || []).forEach((id) => {
       const st = d.stations[id];
       if (!st) return;
-      objets.push([`Aller à ${st.nom}`, "station", () => ouvrirLentille(id, document.querySelector(`.station[data-id="${id}"] button`))]);
+      const ouvrirSt = () => {
+        const stDiv = trouverParDataset($("#stations"), ".station", "id", id);
+        ouvrirLentille(id, stDiv ? stDiv.querySelector("button") : null);
+      };
+      objets.push([`Aller à ${st.nom}`, "station", ouvrirSt]);
       (st.items || []).forEach((it) => {
-        objets.push([it.quoi, st.nom, () => ouvrirLentille(id, document.querySelector(`.station[data-id="${id}"] button`))]);
+        objets.push([it.quoi, st.nom, ouvrirSt]);
       });
     });
     return [...verbes, ...objets];
@@ -1057,7 +1377,8 @@
   // ── Clavier global ───────────────────────────────────────────────────────────
   document.addEventListener("keydown", (e) => {
     const tag = document.activeElement ? document.activeElement.tagName : "";
-    const saisie = /^(INPUT|TEXTAREA|SELECT)$/.test(tag) || Boolean(document.activeElement && document.activeElement.isContentEditable);
+    const saisie =
+      /^(INPUT|TEXTAREA|SELECT)$/.test(tag) || Boolean(document.activeElement && document.activeElement.isContentEditable);
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       if (paletteEl && paletteEl.open) fermerPalette();
@@ -1066,6 +1387,10 @@
     }
     if (paletteEl && paletteEl.open) return;
     if (e.key === "Escape") {
+      if (estGesteFortEnCours()) {
+        annulerGesteFort();
+        return;
+      }
       if (ouverte) fermerLentille(true);
       else if (porteOuverte !== null) fermerPorte(true);
       return;
@@ -1073,15 +1398,23 @@
     if (saisie || e.metaKey || e.ctrlKey || e.altKey) return;
     if (/^[1-7]$/.test(e.key) && vueCourante) {
       const id = vueCourante.ordre_stations[Number(e.key) - 1];
-      if (id) ouvrirLentille(id, document.querySelector(`.station[data-id="${id}"] button`));
+      if (id) {
+        const stDiv = trouverParDataset($("#stations"), ".station", "id", id);
+        ouvrirLentille(id, stDiv ? stDiv.querySelector("button") : null);
+      }
     }
     if (e.key === "Enter" && document.activeElement === document.body) {
-      document.querySelector(".porte")?.click();
+      const premierePorte = document.querySelector(".porte");
+      if (premierePorte && premierePorte.dataset.segmentCle) {
+        basculerPorte(premierePorte.dataset.segmentCle, premierePorte);
+      }
     }
   });
 
-  // ── Rafraîchissement /api/vue toutes les 10 s (sans perdre état ni focus) ────
+  // ── Rafraîchissement /api/vue toutes les 10 s (un seul en vol, génération vérifiée) ──
   function appliquerVue(d) {
+    if (requetesTouchIdEnCours > 0 || estGesteFortEnCours()) return;
+    annulerGesteFort();
     vueCourante = d;
     if ($("#horloge")) $("#horloge").textContent = d.horloge || "";
     if ($("#livre")) $("#livre").textContent = d.livre || "";
@@ -1092,13 +1425,28 @@
     verifierNouvellesApprobations(d.approbations_ids);
   }
 
-  async function rafraichirVue() {
-    if (requetesTouchIdEnCours > 0) return;
+  async function rafraichirVue({ forcer = false } = {}) {
+    if (requetesTouchIdEnCours > 0 || estGesteFortEnCours()) return;
+    if (controleurRafraichissement !== null) {
+      if (!forcer) return;
+      annulerRafraichissementEnCours();
+    }
+    const gen = ++generationRafraichissement;
+    const controleur = new AbortController();
+    controleurRafraichissement = controleur;
     try {
-      const d = await apiRequete("/api/vue");
+      const d = await apiRequete("/api/vue", { signal: controleur.signal });
+      if (controleur.signal.aborted) return;
+      if (gen !== generationRafraichissement || gen <= generationAppliquee) return;
+      if (requetesTouchIdEnCours > 0 || estGesteFortEnCours()) return;
+      generationAppliquee = gen;
       appliquerVue(d);
     } catch (_err) {
-      // Silencieux en cas d'arrêt temporaire du serveur local
+      // Silencieux en cas d'annulation (AbortError) ou d'arrêt temporaire du serveur local
+    } finally {
+      if (controleurRafraichissement === controleur) {
+        controleurRafraichissement = null;
+      }
     }
   }
 
@@ -1118,15 +1466,19 @@
   window.addEventListener("resize", () => {
     clearTimeout(attenteResize);
     attenteResize = setTimeout(() => {
+      if (estGesteFortEnCours() || requetesTouchIdEnCours > 0) return;
       const o = ouverte;
       fermerLentille(false);
       placer();
-      if (o) ouvrirLentille(o, document.querySelector(`.station[data-id="${o}"] button`));
+      if (o) {
+        const stDiv = trouverParDataset($("#stations"), ".station", "id", o);
+        ouvrirLentille(o, stDiv ? stDiv.querySelector("button") : null);
+      }
     }, 120);
   });
 
   // Placement immédiat de l'anneau sur le rendu serveur, puis hydratation et polling 10 s
   placer();
-  rafraichirVue();
-  setInterval(rafraichirVue, 10000);
+  rafraichirVue({ forcer: true });
+  setInterval(() => rafraichirVue({ forcer: false }), 10000);
 })();

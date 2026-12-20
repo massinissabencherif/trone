@@ -7,6 +7,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,231 @@ from .erreurs import ErreurTrone
 _CHEMIN_REGISTRE = "registre/registre.jsonl"
 _CHEMIN_ANCRAGES = "registre/ancrages"
 _FICHIER_MARQUEUR_ENVOI = "archives-envoi-attente.json"
+_CACHE_TAILLE_MAX = 64
+
+
+@dataclass
+class _EntreeCacheRegistre:
+    cle_stat: tuple[int, int, int]
+    octets: bytes
+    entrees: list[dict[str, Any]]
+    erreur_lecture: str | None
+    erreurs_verif: list[str] | None
+
+
+_LOCK_CACHE_REGISTRE = threading.Lock()
+_CACHE_REGISTRE: dict[Path, _EntreeCacheRegistre] = {}
+
+_LOCK_CACHE_HEAD_REGISTRE = threading.Lock()
+_CACHE_HEAD_REGISTRE: dict[tuple[Path, str], tuple[bool, bytes, int]] = {}
+
+
+def _resoudre_chemin(chemin: Path) -> Path:
+    try:
+        return chemin.resolve()
+    except OSError:
+        return chemin
+
+
+def lire_registre_cache(
+    chemin: Path, *, verifier: bool = False
+) -> tuple[list[dict[str, Any]], list[str], str | None, bytes]:
+    """Lit (et vérifie optionnellement) registre.jsonl avec cache invalidé par (mtime_ns, size, ino)."""
+    try:
+        st = chemin.stat()
+    except OSError:
+        return [], [], None, b""
+
+    cle_stat = (st.st_mtime_ns, st.st_size, st.st_ino)
+    cle_chemin = _resoudre_chemin(chemin)
+
+    with _LOCK_CACHE_REGISTRE:
+        en_cache = _CACHE_REGISTRE.get(cle_chemin)
+        if en_cache is not None and en_cache.cle_stat == cle_stat:
+            if not verifier or en_cache.erreurs_verif is not None:
+                return (
+                    list(en_cache.entrees),
+                    list(en_cache.erreurs_verif or []),
+                    en_cache.erreur_lecture,
+                    en_cache.octets,
+                )
+
+    # Lecture hors verrou global pour ne pas bloquer d'autres requêtes
+    try:
+        octets = chemin.read_bytes()
+    except OSError as exc:
+        return [], [], f"Registre illisible : {exc}", b""
+
+    entrees: list[dict[str, Any]] = []
+    erreur_lecture: str | None = None
+    try:
+        texte = octets.decode("utf-8")
+        for ligne in texte.splitlines():
+            propre = ligne.strip()
+            if not propre:
+                continue
+            entrees.append(json.loads(propre))
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        entrees = []
+        erreur_lecture = f"Registre illisible : {exc}"
+
+    erreurs_verif: list[str] | None = None
+    if verifier:
+        try:
+            erreurs_verif = Registre(chemin).verifier()
+        except (OSError, ValueError) as exc:
+            erreurs_verif = [str(exc)]
+
+    entree_cache = _EntreeCacheRegistre(
+        cle_stat=cle_stat,
+        octets=octets,
+        entrees=entrees,
+        erreur_lecture=erreur_lecture,
+        erreurs_verif=erreurs_verif,
+    )
+    with _LOCK_CACHE_REGISTRE:
+        if len(_CACHE_REGISTRE) >= _CACHE_TAILLE_MAX and cle_chemin not in _CACHE_REGISTRE:
+            _CACHE_REGISTRE.pop(next(iter(_CACHE_REGISTRE)))
+        _CACHE_REGISTRE[cle_chemin] = entree_cache
+
+    return list(entrees), list(erreurs_verif or []), erreur_lecture, octets
+
+
+def _lire_registre_head_cache(racine: Path, head_sha: str) -> tuple[bool, bytes, int]:
+    """Lit HEAD:registre/registre.jsonl une seule fois par (dépôt, commit HEAD immuable)."""
+    cle = (_resoudre_chemin(racine), head_sha)
+    with _LOCK_CACHE_HEAD_REGISTRE:
+        en_cache = _CACHE_HEAD_REGISTRE.get(cle)
+        if en_cache is not None:
+            return en_cache
+
+    try:
+        res = executer_avec_groupe(
+            ["git", "-C", str(racine), "show", f"{head_sha}:{_CHEMIN_REGISTRE}"],
+            timeout=30,
+            text=False,
+        )
+    except (TimeoutGroupeExpire, OSError):
+        return False, b"", 0
+
+    if res.returncode != 0:
+        resultat = (False, b"", 0)
+    else:
+        octets = bytes(res.stdout or b"")
+        nb = sum(1 for ligne in octets.splitlines() if ligne.strip())
+        resultat = (True, octets, nb)
+
+    with _LOCK_CACHE_HEAD_REGISTRE:
+        if len(_CACHE_HEAD_REGISTRE) >= _CACHE_TAILLE_MAX and cle not in _CACHE_HEAD_REGISTRE:
+            _CACHE_HEAD_REGISTRE.pop(next(iter(_CACHE_HEAD_REGISTRE)))
+        _CACHE_HEAD_REGISTRE[cle] = resultat
+    return resultat
+
+
+def _sha_ref_distante_sans_git(racine: Path, branche: str) -> str | None:
+    """Lit rapidement le SHA de origin/<branche> depuis .git sans lancer de sous-processus."""
+    dot_git = racine / ".git"
+    if not dot_git.is_dir():
+        return None
+    ref_rel = f"refs/remotes/origin/{branche}"
+    fichier_ref = dot_git / ref_rel
+    if fichier_ref.is_file():
+        try:
+            contenu = fichier_ref.read_text(encoding="utf-8").strip()
+            if len(contenu) == 40:
+                return contenu
+        except OSError:
+            pass
+    packed = dot_git / "packed-refs"
+    if packed.is_file():
+        try:
+            for ligne in packed.read_text(encoding="utf-8").splitlines():
+                if not ligne or ligne.startswith(("#", "^")):
+                    continue
+                morceaux = ligne.split(" ", 1)
+                if len(morceaux) == 2 and morceaux[1].strip() == ref_rel:
+                    return morceaux[0].strip()
+        except OSError:
+            pass
+    return None
+
+
+def _analyser_statut_porcelain_v2(stdout: str) -> dict[str, Any]:
+    """Parse la sortie de `git status --porcelain=v2 --branch -uall -z`."""
+    branch_oid = ""
+    branch_head = ""
+    upstream = False
+    commits_avance = 0
+    registre_modifie = False
+    registre_non_suivi = False
+    registre_supprime_index = False
+    ancrages_non_commites = 0
+    autres: list[str] = []
+
+    def _classer_chemin(chemin: str, *, non_suivi: bool = False, xy: str = "") -> None:
+        nonlocal registre_modifie, registre_non_suivi, registre_supprime_index, ancrages_non_commites
+        if chemin == _CHEMIN_REGISTRE:
+            registre_modifie = True
+            if non_suivi:
+                registre_non_suivi = True
+            if xy.startswith("D"):
+                registre_supprime_index = True
+        elif chemin.startswith(_CHEMIN_ANCRAGES + "/") or chemin == _CHEMIN_ANCRAGES:
+            ancrages_non_commites += 1
+        else:
+            autres.append(chemin)
+
+    tokens = stdout.split("\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        i += 1
+        if not tok:
+            continue
+        if tok.startswith("# branch.oid "):
+            branch_oid = tok[len("# branch.oid ") :].strip()
+        elif tok.startswith("# branch.head "):
+            branch_head = tok[len("# branch.head ") :].strip()
+        elif tok.startswith("# branch.upstream "):
+            upstream = True
+        elif tok.startswith("# branch.ab "):
+            morceaux = tok[len("# branch.ab ") :].split()
+            if morceaux and morceaux[0].startswith("+"):
+                try:
+                    commits_avance = int(morceaux[0][1:])
+                except ValueError:
+                    commits_avance = 0
+        elif tok.startswith("1 "):
+            parts = tok.split(" ", 8)
+            if len(parts) == 9:
+                _classer_chemin(parts[8], xy=parts[1])
+        elif tok.startswith("2 "):
+            parts = tok.split(" ", 9)
+            orig = tokens[i] if i < n else ""
+            i += 1
+            if len(parts) == 10:
+                _classer_chemin(parts[9], xy=parts[1])
+                if orig == _CHEMIN_REGISTRE:
+                    registre_supprime_index = True
+        elif tok.startswith("u "):
+            parts = tok.split(" ", 10)
+            if len(parts) == 11:
+                _classer_chemin(parts[10], xy=parts[1])
+        elif tok.startswith("? "):
+            _classer_chemin(tok[2:], non_suivi=True)
+
+    return {
+        "branch_oid": branch_oid,
+        "branch_head": branch_head,
+        "upstream": upstream,
+        "commits_avance": commits_avance,
+        "registre_modifie": registre_modifie,
+        "registre_non_suivi": registre_non_suivi,
+        "registre_supprime_index": registre_supprime_index,
+        "ancrages_non_commites": ancrages_non_commites,
+        "autres": autres,
+    }
 
 
 def _git(
@@ -306,8 +533,21 @@ def _synchroniser_index_reel(
         pass
 
 
-def etat_archives(cfg: Config) -> dict[str, Any]:
-    """Retourne l'état courant du dépôt Archives (entrées non commitées, envoi en attente)."""
+def _nettoyer_marqueur_si_synchronise(cfg: Config, *, avance: int, upstream: bool) -> bool:
+    """Nettoie le marqueur d'envoi obsolète (appelé uniquement dans les mutations)."""
+    marqueur = _lire_marqueur_envoi_attente(cfg)
+    if upstream and avance == 0 and marqueur is not None:
+        _supprimer_marqueur_envoi_attente(cfg)
+        return False
+    return marqueur is not None
+
+
+def etat_archives(
+    cfg: Config,
+    *,
+    registre_precharge: tuple[list[dict[str, Any]], list[str], str | None, bytes] | None = None,
+) -> dict[str, Any]:
+    """Retourne l'état courant du dépôt Archives en lecture pure (1 appel Git en régime permanent)."""
     if not cfg.archives.is_dir():
         return {
             "disponible": False,
@@ -322,44 +562,101 @@ def etat_archives(cfg: Config) -> dict[str, Any]:
             "problemes": [f"Dépôt Archives introuvable : {cfg.archives}"],
         }
 
-    registre = Registre(cfg.registre_chemin)
-    problemes: list[str] = verifier_depot_git_registre(cfg.archives)
-    try:
-        nb_entrees = len(registre.entrees())
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        nb_entrees = 0
-        problemes.append(f"Registre illisible : {exc}")
+    if registre_precharge is not None:
+        entrees, erreurs_verif, erreur_lecture, octets_registre = registre_precharge
+    else:
+        entrees, erreurs_verif, erreur_lecture, octets_registre = lire_registre_cache(
+            cfg.registre_chemin, verifier=True
+        )
 
-    try:
-        problemes.extend(registre.verifier())
-        problemes.extend(verifier_contre_git(cfg.archives))
-    except (OSError, ValueError) as exc:
-        problemes.append(str(exc))
-
-    entrees_non_commitees = _compter_entrees_non_commitees(cfg, nb_entrees)
-
-    statut = _git(cfg.archives, "--no-optional-locks", "status", "--porcelain", "-uall")
+    nb_entrees = len(entrees)
+    problemes: list[str] = []
+    entrees_non_commitees = nb_entrees
     ancrages_non_commites = 0
     registre_modifie = False
     autres: list[str] = []
-    if statut.returncode == 0:
-        for ligne in statut.stdout.splitlines():
-            if len(ligne) < 4:
-                continue
-            chemin = ligne[3:].strip().strip('"')
-            if chemin == _CHEMIN_REGISTRE:
-                registre_modifie = True
-            elif chemin.startswith(_CHEMIN_ANCRAGES + "/") or chemin == _CHEMIN_ANCRAGES:
-                ancrages_non_commites += 1
-            else:
-                autres.append(chemin)
+    commits_avance = 0
+    upstream = False
 
-    commits_avance, upstream = _commits_en_avance(cfg.archives)
+    if not (cfg.archives / ".git").exists():
+        problemes.append(f"Le dossier Archives n'est pas un dépôt Git (.git absent) : {cfg.archives}")
+    else:
+        statut = _git(
+            cfg.archives,
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-uall",
+            "-z",
+        )
+        if statut.returncode != 0:
+            problemes.extend(verifier_depot_git_registre(cfg.archives))
+        else:
+            info_st = _analyser_statut_porcelain_v2(statut.stdout)
+            branch_oid: str = info_st["branch_oid"]
+            branch_head: str = info_st["branch_head"]
+            upstream = bool(info_st["upstream"])
+            commits_avance = int(info_st["commits_avance"])
+            registre_modifie = bool(info_st["registre_modifie"])
+            ancrages_non_commites = int(info_st["ancrages_non_commites"])
+            autres = list(info_st["autres"])
+
+            if not branch_oid or branch_oid == "(initial)":
+                problemes.append("Le dépôt Archives n'a pas de commit HEAD.")
+            else:
+                present_head, octets_head, nb_commitees = _lire_registre_head_cache(
+                    cfg.archives, branch_oid
+                )
+                if not present_head:
+                    if info_st["registre_non_suivi"] or info_st["registre_supprime_index"]:
+                        problemes.append(
+                            f"Le fichier {_CHEMIN_REGISTRE} n'est pas suivi par Git dans Archives."
+                        )
+                    problemes.append(
+                        f"Le fichier {_CHEMIN_REGISTRE} est absent de HEAD dans Archives."
+                    )
+                else:
+                    if info_st["registre_supprime_index"]:
+                        problemes.append(
+                            f"Le fichier {_CHEMIN_REGISTRE} n'est pas suivi par Git dans Archives."
+                        )
+                    if octets_head and (
+                        not cfg.registre_chemin.is_file()
+                        or not octets_registre.startswith(octets_head)
+                    ):
+                        problemes.append(
+                            "Registre : des entrées commitées ont été retirées ou modifiées"
+                        )
+                    entrees_non_commitees = max(0, nb_entrees - nb_commitees)
+
+            if not upstream and branch_head and branch_head != "(detached)":
+                sha_distant = _sha_ref_distante_sans_git(cfg.archives, branch_head)
+                if sha_distant is not None:
+                    if sha_distant != branch_oid:
+                        commits_avance, upstream = _commits_en_avance(cfg.archives)
+                else:
+                    dot_git = cfg.archives / ".git"
+                    remotes_dir = dot_git / "refs" / "remotes" if dot_git.is_dir() else None
+                    a_remotes = False
+                    if remotes_dir is not None and remotes_dir.is_dir():
+                        try:
+                            a_remotes = any(remotes_dir.iterdir())
+                        except OSError:
+                            a_remotes = False
+                    elif dot_git.is_dir() and (dot_git / "packed-refs").is_file():
+                        a_remotes = True
+                    if a_remotes:
+                        commits_avance, upstream = _commits_en_avance(cfg.archives)
+
+    if erreur_lecture is not None:
+        problemes.append(erreur_lecture)
+    problemes.extend(erreurs_verif)
+
+    # Lecture pure : ne jamais supprimer le marqueur d'envoi ici (nettoyé dans enregistrer/envoyer)
     marqueur_envoi = _lire_marqueur_envoi_attente(cfg)
-    if upstream and commits_avance == 0 and marqueur_envoi is not None:
-        _supprimer_marqueur_envoi_attente(cfg)
-        marqueur_envoi = None
-    envoi_en_attente = commits_avance > 0 or marqueur_envoi is not None
+    marqueur_actif = marqueur_envoi is not None and not (upstream and commits_avance == 0)
+    envoi_en_attente = commits_avance > 0 or marqueur_actif
     a_enregistrer = registre_modifie or entrees_non_commitees > 0 or ancrages_non_commites > 0
 
     return {
@@ -403,8 +700,9 @@ def enregistrer(cfg: Config) -> dict[str, Any]:
 
         chemins = _chemins_autorises_modifies(cfg.archives)
         if not chemins:
-            avance, _ = _commits_en_avance(cfg.archives)
-            en_attente = avance > 0 or _lire_marqueur_envoi_attente(cfg) is not None
+            avance, upstream = _commits_en_avance(cfg.archives)
+            marqueur_actif = _nettoyer_marqueur_si_synchronise(cfg, avance=avance, upstream=upstream)
+            en_attente = avance > 0 or marqueur_actif
             raise ErreurTrone(
                 "RIEN_A_ENREGISTRER",
                 "Aucune entrée ou ancrage non commité à enregistrer.",
@@ -447,8 +745,9 @@ def enregistrer(cfg: Config) -> dict[str, Any]:
                 )
             arbre_attendu = res_tree.stdout.strip()
             if arbre_attendu == arbre_avant:
-                avance, _ = _commits_en_avance(cfg.archives)
-                en_attente = avance > 0 or _lire_marqueur_envoi_attente(cfg) is not None
+                avance, upstream = _commits_en_avance(cfg.archives)
+                marqueur_actif = _nettoyer_marqueur_si_synchronise(cfg, avance=avance, upstream=upstream)
+                en_attente = avance > 0 or marqueur_actif
                 raise ErreurTrone(
                     "RIEN_A_ENREGISTRER",
                     "Aucune entrée ou ancrage non commité à enregistrer.",
