@@ -80,6 +80,26 @@ _STATUT_PAR_CODE: dict[str, int] = {
     "DEJA_DECIDEE": 409,
     "RIEN_A_ENREGISTRER": 409,
     "ECHEC_PUSH": 502,
+    "COMMANDE_INTROUVABLE": 404,
+    "TRANSITION_INTERDITE": 409,
+    "REVISION_PERIMEE": 409,
+    "BAIL_PERDU": 409,
+    "BAIL_ACTIF": 409,
+    "CONFLIT": 409,
+    "ERREUR_BRANCHE": 409,
+    "PLAN_INVALIDE": 400,
+    "CONFIGURATION_INVALIDE": 400,
+    "DEPOT_INCONNU": 400,
+    "IDEE_INVALIDE": 400,
+    "ERREUR_SIGNATURE": 403,
+    "SIGNATURE_EXPIREE": 408,
+    "ERREUR_QUOTAS": 503,
+    "ATELIER_INDISPONIBLE": 503,
+    "ERREUR_INTEGRATION": 502,
+    "ERREUR_DELEGATION": 502,
+    "ERREUR_VERIFICATION": 502,
+    "API_INCOMPATIBLE": 502,
+    "ERREUR_ATELIER": 502,
 }
 
 
@@ -608,6 +628,166 @@ def creer_app(
         res = await anyio.to_thread.run_sync(noyau.changer_idee, c, ident, nouvel_etat)
         return JSONResponse({"version_api": noyau.VERSION_API, "idee": res})
 
+    def _verifier_ident_commande(ident: str) -> str:
+        if not est_ident_strict(ident):
+            raise ErreurTrone("PARAMETRE_INVALIDE", f"Identifiant de commande invalide : {ident!r}")
+        return ident
+
+    async def api_commandes_lister(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+
+        def _charger() -> tuple[list[dict[str, Any]], list[str]]:
+            return noyau.commandes(c), noyau.depots_atelier(c)
+
+        liste, depots = await anyio.to_thread.run_sync(_charger)
+        return JSONResponse(
+            {"version_api": noyau.VERSION_API, "commandes": liste, "depots": depots}
+        )
+
+    async def api_commandes_creer(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        corps = await _lire_corps_json(request)
+        depot = corps.get("depot")
+        titre = corps.get("titre")
+        texte = corps.get("texte")
+        idee = corps.get("idee")
+        rapide = corps.get("rapide", False)
+        cle_idempotence = corps.get("cle_idempotence")
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.commander(
+                c,
+                depot,
+                titre,
+                texte=texte,
+                idee=idee,
+                rapide=rapide,
+                cle_idempotence=cle_idempotence,
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res}, status_code=201)
+
+    async def api_commande_detail(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        detail = await anyio.to_thread.run_sync(noyau.commande, c, ident)
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": detail})
+
+    async def api_commande_valider_spec(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.valider_spec(
+                c,
+                ident,
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_commande_corriger_spec(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request)
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.corriger_spec(
+                c,
+                ident,
+                corps.get("remarque"),
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_commande_lancer_fabrication(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.lancer_fabrication(
+                c,
+                ident,
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_commande_accepter(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        # Signature Touch ID (forge-atelier) jusqu'à 75 s : toujours hors de la boucle du serveur
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.accepter(
+                c,
+                ident,
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_commande_renvoyer(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request)
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.renvoyer(
+                c,
+                ident,
+                corps.get("remarque"),
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_commande_abandonner(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.abandonner(
+                c,
+                ident,
+                motif=corps.get("motif"),
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_commande_reessayer(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.reessayer(
+                c,
+                ident,
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_commande_reprendre(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.reprendre(
+                c,
+                ident,
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
     # ── Routes HTML : Page unique, fragments htmx (10 s) et actions ──────────
 
     async def page_accueil(_request: Request) -> HTMLResponse:
@@ -1006,6 +1186,18 @@ def creer_app(
         Route("/api/idees", api_idees_lister, methods=["GET"]),
         Route("/api/idees", api_idees_creer, methods=["POST"]),
         Route("/api/idees/{ident:str}", api_idees_changer, methods=["PATCH", "POST"]),
+        # Commandes de l'Atelier
+        Route("/api/commandes", api_commandes_lister, methods=["GET"]),
+        Route("/api/commandes", api_commandes_creer, methods=["POST"]),
+        Route("/api/commandes/{ident:str}", api_commande_detail, methods=["GET"]),
+        Route("/api/commandes/{ident:str}/valider-spec", api_commande_valider_spec, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/corriger-spec", api_commande_corriger_spec, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/lancer-fabrication", api_commande_lancer_fabrication, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/accepter", api_commande_accepter, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/renvoyer", api_commande_renvoyer, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/abandonner", api_commande_abandonner, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/reessayer", api_commande_reessayer, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/reprendre", api_commande_reprendre, methods=["POST"]),
         # PWA, redirection externe validée et statiques
         Route("/sortie/veille/{ident:str}", route_sortie_veille, methods=["GET"]),
         Route("/manifest.webmanifest", route_manifest, methods=["GET"]),

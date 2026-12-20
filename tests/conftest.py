@@ -224,6 +224,18 @@ def cle_ed25519(tmp_path: Path) -> tuple[Path, str, str]:
     return cle_privee, cle_publique, "massi@forge.local"
 
 
+@pytest.fixture(autouse=True)
+def _isoler_sys_modules_atelier() -> Any:
+    """Purge les modules `atelier.*` de `sys.modules` entre chaque test."""
+    for nom in [k for k in list(sys.modules) if k == "atelier" or k.startswith("atelier.")]:
+        sys.modules.pop(nom, None)
+    try:
+        yield
+    finally:
+        for nom in [k for k in list(sys.modules) if k == "atelier" or k.startswith("atelier.")]:
+            sys.modules.pop(nom, None)
+
+
 @pytest.fixture
 def env_trone(tmp_path: Path, cle_ed25519: tuple[Path, str, str]) -> dict[str, Any]:
     """Prépare un environnement complet et isolé dans tmp_path."""
@@ -249,6 +261,7 @@ def env_trone(tmp_path: Path, cle_ed25519: tuple[Path, str, str]) -> dict[str, A
         archives=archives,
         depot_banc=depot_banc,
         hub_mcp=hub_mcp,
+        atelier=tmp_path / "atelier" / "src",
         adresse="127.0.0.1",
         port=8766,
         cle_publique=cle_publique,

@@ -20,6 +20,7 @@ def test_valeurs_par_defaut_sans_fichier(tmp_path: Path, monkeypatch: pytest.Mon
     assert cfg.archives == Path.home() / "Desktop" / "archives"
     assert cfg.depot_banc == Path.home() / "Desktop" / "banc"
     assert cfg.hub_mcp == Path.home() / "Desktop" / "hub-mcp"
+    assert cfg.atelier == Path.home() / "Desktop" / "atelier" / "src"
     assert cfg.adresse == "127.0.0.1"
     assert cfg.port == 8766
     assert cfg.signataire == Path.home() / ".local" / "bin" / "forge-signer"
@@ -37,6 +38,7 @@ hub = "~/mon-hub"
 archives = "~/mes-archives"
 depot_banc = "~/mon-banc"
 hub_mcp = "~/mon-hub-mcp"
+atelier = "~/mon-atelier/src"
 
 [serveur]
 adresse = "127.0.0.1"
@@ -66,6 +68,7 @@ archives = "/opt/bin/archives"
     assert cfg.archives == Path.home() / "mes-archives"
     assert cfg.depot_banc == Path.home() / "mon-banc"
     assert cfg.hub_mcp == Path.home() / "mon-hub-mcp"
+    assert cfg.atelier == Path.home() / "mon-atelier" / "src"
     assert cfg.port == 9001
     assert cfg.cle_publique.startswith("ecdsa-sha2-nistp384 ")
     assert cfg.principal == "massi@forge"

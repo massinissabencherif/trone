@@ -276,6 +276,7 @@ hub = {str(cfg.hub)!r}
 archives = {str(cfg.archives)!r}
 depot_banc = {str(cfg.depot_banc)!r}
 hub_mcp = {str(cfg.hub_mcp)!r}
+atelier = {str(cfg.atelier)!r}
 
 [serveur]
 adresse = "127.0.0.1"

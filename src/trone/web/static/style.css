@@ -502,6 +502,23 @@ svg.anneau {
   color: var(--faible);
 }
 
+.form-compact label.case-ligne {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--texte);
+  cursor: pointer;
+}
+
+.lentille-outil-details {
+  margin-bottom: 10px;
+}
+
+textarea.champ {
+  resize: vertical;
+  min-height: 76px;
+}
+
 .champ {
   width: 100%;
   padding: 7px 10px;

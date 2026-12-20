@@ -512,7 +512,6 @@ def test_rail_ordre_chronologique_cap_10_et_maintenant_seul_si_calme(env_trone: 
     signataire = SignataireCleFichier(env_trone["cle_privee"])
 
     # 1 promotion signée (dans les 24h via ts actuel -> testons avec maintenant = datetime.now)
-    maintenant_reel = datetime.now(FUSEAU_PARIS)
     creer_experience(
         env_trone["labo"],
         "exp-rail-prom",
@@ -522,6 +521,7 @@ def test_rail_ordre_chronologique_cap_10_et_maintenant_seul_si_calme(env_trone: 
         challenger_sha=v2,
     )
     noyau.promouvoir(cfg, "exp-rail-prom", champion_attendu=v1, signataire=signataire)
+    maintenant_reel = datetime.now(FUSEAU_PARIS)
 
     # 10 ordres répartis dans les dernières 12 heures + 1 ordre vieux de 48 h (doit être ignoré)
     for i in range(10):
@@ -887,6 +887,18 @@ def test_regle3_decisions_massi_et_delegation_terminee_hors_phrase(env_trone: di
     assert segs[0]["texte"] == "Une attente : valider le budget mensuel du Livre"
     assert "Déjà fait" not in segs[0]["texte"]
 
+    # Plusieurs attentes : la phrase nomme la première et compte les autres (jamais « demandent ta décision »).
+    (cfg.hub / "attentes.md").write_text(
+        "# Attentes de Massi\n\n- Valider le budget mensuel du Livre\n- Autoriser la clé de la Forge\n"
+        "- Choisir la première commande\n",
+        encoding="utf-8",
+    )
+    v_plusieurs = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    seg = v_plusieurs["arbitre"]["segments"][0]
+    phrase = seg["texte"] + seg["suite"]
+    assert phrase == "À faire : valider le budget mensuel du Livre (et 2 autres)."
+    assert len(phrase) <= 80
+
 
 def test_regle4_delegations_titres_reconcilies_en_cours_figees_arretees_terminees(
     env_trone: dict[str, Any],
@@ -1106,7 +1118,6 @@ def test_regle6_rail_titres_reels_cap_4_delegations_et_maintenant(env_trone: dic
     depot = env_trone["depot_cible"]
     v1, v2 = env_trone["sha_v1"], env_trone["sha_v2"]
     signataire = SignataireCleFichier(env_trone["cle_privee"])
-    maintenant_reel = datetime.now(FUSEAU_PARIS)
 
     # 1 promotion signée (tests-python) + 1 entrée d'ancrage au registre
     creer_experience(
@@ -1119,6 +1130,7 @@ def test_regle6_rail_titres_reels_cap_4_delegations_et_maintenant(env_trone: dic
         challenger_sha=v2,
     )
     noyau.promouvoir(cfg, "exp-r6-prom", champion_attendu=v1, signataire=signataire)
+    maintenant_reel = datetime.now(FUSEAU_PARIS)
 
     from archives.registre import Registre
 

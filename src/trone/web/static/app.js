@@ -136,6 +136,9 @@
   let declencheurStationId = null;
   let positions = {};
   let requetesTouchIdEnCours = 0;
+  const TOUCH_ID_MSG_DEFAUT = "Pose ton doigt sur Touch ID… (délai jusqu'à 60 s)";
+  const TOUCH_ID_MSG_ATELIER = "Pose ton doigt sur Touch ID (forge-atelier)… (délai jusqu'à 75 s)";
+  let messageTouchIdCourant = TOUCH_ID_MSG_DEFAUT;
   let minuteurAvis = null;
   let cartesInitialisees = false;
   const cartesConnues = new Set();
@@ -190,7 +193,10 @@
   });
 
   // ── API JSON protégée (X-Trone-CSRF + same-origin) ───────────────────────────
-  async function apiRequete(url, { method = "GET", body = null, touchId = false, signal = undefined } = {}) {
+  async function apiRequete(
+    url,
+    { method = "GET", body = null, touchId = false, touchIdMessage = TOUCH_ID_MSG_DEFAUT, signal = undefined } = {}
+  ) {
     const headers = {};
     if (CSRF) headers["X-Trone-CSRF"] = CSRF;
     if (body !== null) headers["Content-Type"] = "application/json";
@@ -198,6 +204,7 @@
     if (touchId) {
       annulerRafraichissementEnCours();
       requetesTouchIdEnCours += 1;
+      messageTouchIdCourant = touchIdMessage || TOUCH_ID_MSG_DEFAUT;
       majBandeauTouchId();
     }
     try {
@@ -218,6 +225,7 @@
     } finally {
       if (touchId) {
         requetesTouchIdEnCours = Math.max(0, requetesTouchIdEnCours - 1);
+        if (requetesTouchIdEnCours === 0) messageTouchIdCourant = TOUCH_ID_MSG_DEFAUT;
         majBandeauTouchId();
       }
     }
@@ -225,7 +233,10 @@
 
   function majBandeauTouchId() {
     const bandeau = $("#bandeau-touch-id");
-    if (bandeau) bandeau.hidden = requetesTouchIdEnCours === 0;
+    if (!bandeau) return;
+    const texteEl = bandeau.querySelector("span");
+    if (texteEl) texteEl.textContent = messageTouchIdCourant;
+    bandeau.hidden = requetesTouchIdEnCours === 0;
   }
 
   function avis(texte) {
@@ -305,6 +316,59 @@
     }
   }
 
+  function formaterSpecCommande(cmd) {
+    if (!cmd || typeof cmd !== "object") return "(spécification indisponible)";
+    const entete = [
+      `Commande : ${cmd.titre || cmd.id || ""}`,
+      `Dépôt : ${cmd.depot || "—"} · Voie : ${cmd.voie || "normale"} · État : ${cmd.etat || "—"}`,
+    ];
+    if (cmd.spec) {
+      return `${entete.join("\n")}\n\n${cmd.spec}`;
+    }
+    if (cmd.demande) {
+      return `${entete.join("\n")}\n\nSpécification non encore rédigée.\n\nDemande :\n${cmd.demande}`;
+    }
+    return `${entete.join("\n")}\n\n(aucune spécification disponible pour l'instant)`;
+  }
+
+  function formaterLivraisonCommande(cmd) {
+    if (!cmd || typeof cmd !== "object") return "(livraison indisponible)";
+    const lignes = [
+      `Commande : ${cmd.titre || cmd.id || ""}`,
+      `Dépôt : ${cmd.depot || "—"} · Voie : ${cmd.voie || "normale"} · État : ${cmd.etat || "—"}`,
+    ];
+    if (cmd.branche) {
+      const sha = cmd.head_sha ? ` (${String(cmd.head_sha).slice(0, 12)})` : "";
+      lignes.push(`Branche : ${cmd.branche}${sha}`);
+    }
+    if (cmd.merge_sha) lignes.push(`Fusion : ${cmd.merge_sha}`);
+    if (cmd.motif_echec) lignes.push(`Motif d'échec : ${cmd.motif_echec}`);
+    if (cmd.motif_attente) lignes.push(`Motif d'attente : ${cmd.motif_attente}`);
+    if (cmd.etape_interrompue) lignes.push(`Étape interrompue : ${cmd.etape_interrompue}`);
+
+    const passes = Array.isArray(cmd.passes) ? cmd.passes : [];
+    let livraisonMd = null;
+    for (let i = passes.length - 1; i >= 0; i -= 1) {
+      if (passes[i] && typeof passes[i].livraison_markdown === "string" && passes[i].livraison_markdown.trim()) {
+        livraisonMd = passes[i].livraison_markdown;
+        break;
+      }
+    }
+    if (livraisonMd) {
+      return `${lignes.join("\n")}\n\n${livraisonMd}`;
+    }
+    if (cmd.livraison && typeof cmd.livraison === "object") {
+      return `${lignes.join("\n")}\n\n${JSON.stringify(cmd.livraison, null, 2)}`;
+    }
+    if (cmd.spec) {
+      return `${lignes.join("\n")}\n\nSpécification :\n${cmd.spec}`;
+    }
+    if (cmd.demande) {
+      return `${lignes.join("\n")}\n\nDemande :\n${cmd.demande}`;
+    }
+    return `${lignes.join("\n")}\n\n(aucune livraison disponible pour l'instant)`;
+  }
+
   // ── Exécution des vrais gestes ───────────────────────────────────────────────
   async function executerGeste(geste, bouton) {
     if (!geste) return;
@@ -324,6 +388,39 @@
       } catch (err) {
         avis(err.message);
       }
+      return;
+    }
+    if (geste.action === "voir_spec" || geste.action === "voir_livraison") {
+      try {
+        const res = await apiRequete(geste.url);
+        const cmd = res.commande || {};
+        const prefixe = geste.action === "voir_spec" ? "Spec" : "Livraison";
+        const titreCmd = cmd.titre || geste.titre_commande || cmd.id || "";
+        const contenu =
+          geste.action === "voir_spec" ? formaterSpecCommande(cmd) : formaterLivraisonCommande(cmd);
+        ouvrirPanneauTexte(`${prefixe} · ${titreCmd}`, contenu);
+      } catch (err) {
+        avis(err.message);
+      }
+      return;
+    }
+    if (geste.action === "transformer_idee") {
+      const texteInitial = (geste.payload && geste.payload.texte) || "";
+      ouvrirPanneauPalette(
+        "Passer une commande",
+        construireFormulaireCommande({ texteInitial, onSucces: fermerPalette })
+      );
+      return;
+    }
+    if (geste.action === "corriger_spec" || geste.action === "renvoyer") {
+      const titrePanneau =
+        geste.action === "corriger_spec"
+          ? `Corriger la spec · ${geste.titre_commande || ""}`
+          : `Renvoyer · ${geste.titre_commande || ""}`;
+      ouvrirPanneauPalette(
+        titrePanneau,
+        construireFormulaireRemarque(geste, { onSucces: fermerPalette })
+      );
       return;
     }
     if (geste.confirmer && !window.confirm(geste.confirmer)) {
@@ -349,6 +446,34 @@
       } else if (geste.action === "changer_idee") {
         await apiRequete(geste.url, { method: "PATCH", body: geste.payload || {} });
         avis("Idée mise à jour.");
+      } else if (geste.action === "valider_spec") {
+        const res = await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
+        const errLanc = res && res.commande && res.commande.erreur_lancement;
+        if (errLanc && errLanc.message) {
+          avis(`Spec validée, fabrication en attente : ${errLanc.message}`);
+        } else {
+          avis("Spec validée, fabrication lancée.");
+        }
+      } else if (geste.action === "lancer_fabrication") {
+        await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
+        avis("Fabrication lancée.");
+      } else if (geste.action === "accepter") {
+        await apiRequete(geste.url, {
+          method: "POST",
+          body: geste.payload || {},
+          touchId: true,
+          touchIdMessage: TOUCH_ID_MSG_ATELIER,
+        });
+        avis("Commande acceptée.");
+      } else if (geste.action === "abandonner") {
+        await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
+        avis("Commande abandonnée.");
+      } else if (geste.action === "reessayer") {
+        await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
+        avis("Nouvel essai lancé.");
+      } else if (geste.action === "reprendre") {
+        await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
+        avis("Reprise de la commande lancée.");
       }
       await rafraichirVue({ forcer: true });
     } catch (err) {
@@ -466,7 +591,7 @@
     return b;
   }
 
-  function ligneItem(item, { maxGestes = 3, prefixeFocus = "item" } = {}) {
+  function ligneItem(item, { maxGestes = 4, prefixeFocus = "item" } = {}) {
     const meta = item.meta || {};
     const baseCle = `${prefixeFocus}:${cleItem(item)}`;
     // Aucune URL externe issue de la veille n'est injectée dans href :
@@ -591,7 +716,7 @@
     if (!st) return;
     const pref = `apercu:${seg.station}`;
     annulerGesteFort();
-    const enfants = (st.items || []).slice(0, 4).map((it) => ligneItem(it, { maxGestes: 2, prefixeFocus: pref }));
+    const enfants = (st.items || []).slice(0, 4).map((it) => ligneItem(it, { maxGestes: 3, prefixeFocus: pref }));
     if (st.geste) {
       enfants.push(
         h("li", {}, h("span", { class: "quoi" }, st.nom), gesteBouton(st.geste, cleGeste(st.geste, `${pref}:station`)))
@@ -975,6 +1100,121 @@
     }
   }
 
+  function construireFormulaireCommande({ texteInitial = "", titreInitial = "", depotInitial = "", onSucces } = {}) {
+    const depots =
+      vueCourante && Array.isArray(vueCourante.depots_atelier) ? vueCourante.depots_atelier : [];
+
+    const optionsDepot = depots.length
+      ? depots.map((nom) => h("option", { value: nom }, nom))
+      : [h("option", { value: "" }, "Aucun dépôt déclaré dans l'Atelier")];
+    const selDepot = h("select", { class: "champ", name: "depot", required: true }, ...optionsDepot);
+    if (depotInitial && depots.includes(depotInitial)) selDepot.value = depotInitial;
+
+    const inputTitre = h("input", {
+      type: "text",
+      class: "champ",
+      name: "titre",
+      maxlength: 200,
+      placeholder: "Titre court de la commande",
+      required: true,
+    });
+    if (titreInitial) inputTitre.value = titreInitial;
+
+    const champDemande = h("textarea", {
+      class: "champ",
+      name: "texte",
+      rows: 4,
+      maxlength: 10000,
+      placeholder: "Décris la demande…",
+      required: true,
+    });
+    if (texteInitial) champDemande.value = texteInitial;
+
+    const caseRapide = h("input", { type: "checkbox", name: "rapide" });
+    const btn = h("button", { type: "submit", class: "geste" }, "Passer la commande");
+    if (!depots.length) btn.disabled = true;
+
+    return h(
+      "form",
+      {
+        class: "form-compact",
+        onsubmit: async (e) => {
+          e.preventDefault();
+          const depot = selDepot.value.trim();
+          const titre = inputTitre.value.trim();
+          const texte = champDemande.value.trim();
+          const rapide = Boolean(caseRapide.checked);
+          if (!depot || !titre || !texte) {
+            avis("Renseigne le dépôt, le titre et la demande.");
+            return;
+          }
+          btn.disabled = true;
+          try {
+            await apiRequete("/api/commandes", {
+              method: "POST",
+              body: { depot, titre, texte, rapide },
+            });
+            inputTitre.value = "";
+            champDemande.value = "";
+            caseRapide.checked = false;
+            avis(`Commande passée (« ${titre} »).`);
+            await rafraichirVue({ forcer: true });
+            if (onSucces) onSucces();
+          } catch (err) {
+            avis(err.message);
+          } finally {
+            btn.disabled = !depots.length;
+          }
+        },
+      },
+      h("label", {}, "Dépôt", selDepot),
+      h("label", {}, "Titre", inputTitre),
+      h("label", {}, "Demande", champDemande),
+      h("label", { class: "case-ligne" }, caseRapide, h("span", {}, "Petite tâche (voie rapide)")),
+      btn
+    );
+  }
+
+  function construireFormulaireRemarque(geste, { onSucces } = {}) {
+    const champ = h("textarea", {
+      class: "champ",
+      name: "remarque",
+      rows: 4,
+      maxlength: 5000,
+      placeholder: "Précise ta remarque pour l'Atelier…",
+      required: true,
+    });
+    const libelleBtn = geste.action === "corriger_spec" ? "Envoyer la correction" : "Renvoyer la commande";
+    const btn = h("button", { type: "submit", class: "geste" }, libelleBtn);
+    return h(
+      "form",
+      {
+        class: "form-compact",
+        onsubmit: async (e) => {
+          e.preventDefault();
+          const remarque = champ.value.trim();
+          if (!remarque) return;
+          btn.disabled = true;
+          try {
+            await apiRequete(geste.url, {
+              method: "POST",
+              body: { ...(geste.payload || {}), remarque },
+            });
+            avis(geste.action === "corriger_spec" ? "Correction de spec demandée." : "Commande renvoyée.");
+            await rafraichirVue({ forcer: true });
+            if (onSucces) onSucces();
+          } catch (err) {
+            avis(err.message);
+          } finally {
+            btn.disabled = false;
+          }
+        },
+      },
+      h("label", {}, "Remarque", champ),
+      btn
+    );
+  }
+
   function outilsStation(id) {
     if (id === "longue-vue") {
       return h(
@@ -996,6 +1236,19 @@
       );
     }
     if (id === "atelier") {
+      if (vueCourante && vueCourante.atelier_disponible) {
+        return h(
+          "div",
+          { class: "lentille-outil" },
+          h(
+            "details",
+            { class: "lentille-outil-details" },
+            h("summary", {}, "Passer une commande"),
+            construireFormulaireCommande()
+          ),
+          construireFormulaireIdee()
+        );
+      }
       return h("div", { class: "lentille-outil" }, construireFormulaireIdee());
     }
     if (id === "banc") {
@@ -1194,14 +1447,22 @@
 
   function entreesPalette() {
     const d = vueCourante;
-    const verbes = [
+    const verbes = [];
+    if (d && d.atelier_disponible) {
+      verbes.push([
+        "Passer une commande",
+        "Atelier",
+        () => ouvrirPanneauPalette("Passer une commande", construireFormulaireCommande({ onSucces: fermerPalette })),
+      ]);
+    }
+    verbes.push(
       ["Noter une idée", "Atelier · idées", () => ouvrirPanneauPalette("Noter une idée", construireFormulaireIdee({ onSucces: fermerPalette }))],
       ["Lancer la veille", "Longue-vue", lancerVeilleAvecConfirmation],
       ["Lancer une expérience", "Banc d'essai", () => ouvrirPanneauPalette("Lancer une expérience du Banc", construireFormulaireBanc({ onSucces: fermerPalette }))],
       ["Ancrer le registre", "Archives", () => ouvrirPanneauPalette("Ancrer le registre", construireFormulaireAncrer({ onSucces: fermerPalette }))],
       ["Chercher au catalogue", "Archives", () => ouvrirPanneauPalette("Catalogue des Archives", construireRechercheCatalogue())],
-      ["Feuille de route", "vue", montrerFeuille],
-    ];
+      ["Feuille de route", "vue", montrerFeuille]
+    );
     if (!d) return verbes;
 
     const objets = [];
@@ -1309,7 +1570,7 @@
     );
     panneau.hidden = false;
     if (!p.open) p.showModal();
-    const premierChamp = panneau.querySelector("input, select, button");
+    const premierChamp = panneau.querySelector("input, textarea, select, button");
     if (premierChamp) premierChamp.focus();
   }
 

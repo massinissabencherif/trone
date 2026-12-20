@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import ipaddress
 import json
 import re
@@ -17,11 +16,13 @@ from urllib.parse import urlsplit
 
 from ._outils import FUSEAU_PARIS
 from . import approbations as _approbations
+from . import commandes as _commandes
 from .approbations import Carte
 from .archives import etat_archives, lire_registre_cache
 from .assistant import idees as lister_idees
 from .avancement import avancement, blocages_projet, nettoyer_markdown
 from .config import Config
+from .erreurs import ErreurTrone
 from .experiences import lister_experiences
 from .ordres import options_ordres, ordres as lister_ordres
 
@@ -208,6 +209,43 @@ _STATION_PROJET_HUB: dict[str, str | None] = {
 _ATTENTES_VIDES: frozenset[str] = frozenset(
     {"aucune", "aucun", "rien", "néant", "neant", "ras", "—", "-", "(aucune)", "(rien)"}
 )
+
+_ETATS_COMMANDE_TRAVAILLE: frozenset[str] = frozenset(
+    {"spec_en_cours", "plan_en_cours", "en_fabrication", "verification", "integration"}
+)
+_ETATS_COMMANDE_ATTEND: frozenset[str] = frozenset(
+    {"spec_proposee", "en_attente", "livree", "push_en_attente"}
+)
+_ETATS_COMMANDE_ERREUR: frozenset[str] = frozenset(
+    {"echec", "conflit", "interrompue"}
+)
+_ETATS_COMMANDE_FINAUX: frozenset[str] = frozenset({"acceptee", "abandonnee"})
+
+_LIBELLES_ETAT_COMMANDE: dict[str, str] = {
+    "spec_en_cours": "spec en cours",
+    "plan_en_cours": "plan en cours",
+    "spec_proposee": "spec à valider",
+    "en_attente": "en attente",
+    "en_fabrication": "en fabrication",
+    "annulation_demandee": "annulation demandée",
+    "verification": "en vérification",
+    "livree": "livrée",
+    "integration": "en intégration",
+    "push_en_attente": "envoi en attente",
+    "conflit": "conflit",
+    "interrompue": "interrompue",
+    "echec": "en échec",
+    "acceptee": "acceptée",
+    "abandonnee": "abandonnée",
+}
+
+_PHASE_TRAVAIL_COMMANDE: dict[str, str] = {
+    "spec_en_cours": "est en spec",
+    "plan_en_cours": "est en plan",
+    "en_fabrication": "est en fabrication",
+    "verification": "est en vérification",
+    "integration": "est en intégration",
+}
 
 
 def _est_ident_strict(valeur: Any) -> bool:
@@ -423,11 +461,8 @@ def _segment_borne(texte: str, suite: str, *, limite: int = _SEGMENT_MAX) -> tup
     return t, s
 
 
-def _atelier_disponible() -> bool:
-    try:
-        return importlib.util.find_spec("atelier") is not None
-    except (ImportError, ValueError):
-        return False
+def _atelier_disponible(cfg: Config) -> bool:
+    return _commandes.atelier_disponible(cfg)
 
 
 def _normaliser_maintenant(maintenant: datetime | None) -> datetime:
@@ -1060,6 +1095,18 @@ def _charger_delegations(
     return en_cours, figees, terminees_reussies, echouees_24h
 
 
+_RE_ATTENTE_ATELIER = re.compile(
+    r"\b(?:atelier|commandes?|specs?|sp[ée]cifications?|fabrications?)\b",
+    re.IGNORECASE,
+)
+
+
+def _attente_concerne_atelier(att: dict[str, str]) -> bool:
+    """Retourne True si une attente de Massi concerne l'Atelier ou les commandes."""
+    texte = f"{att.get('quoi') or ''} {att.get('pourquoi') or ''}"
+    return bool(_RE_ATTENTE_ATELIER.search(texte))
+
+
 def _attente_courte(quoi: str, limite: int = 40) -> str:
     """« Finir les tests du Trône (v0.1…) : « Enregistrer… » — … » → « finir les tests du Trône »."""
     texte = " ".join(str(quoi).split())
@@ -1253,7 +1300,10 @@ class _DonneesVue:
     delegations_terminees: list[dict[str, Any]]
     delegations_echouees: list[dict[str, Any]]
     atelier_disponible: bool
+    commandes_atelier: list[dict[str, Any]]
+    depots_atelier: list[str]
     avertissements: list[str]
+    atelier_erreur: str | None = None
     enregistrer_lien: Callable[[str], str | None] | None = None
 
 
@@ -1302,12 +1352,30 @@ def _collecter_donnees(
     liste_idees = lister_idees(cfg)
     en_cours_dl, figees_dl, terminees_dl, echouees_dl = _charger_delegations(cfg, dt_now)
 
+    at_dispo = _atelier_disponible(cfg)
+    at_erreur: str | None = None
+    commandes_at: list[dict[str, Any]] = []
+    depots_at: list[str] = []
+    avert_atelier: list[str] = []
+    if at_dispo:
+        try:
+            commandes_at = _commandes.commandes(cfg)
+        except ErreurTrone as exc:
+            at_erreur = f"Atelier indisponible ({exc.code}) : {exc.message}"
+            avert_atelier.append(at_erreur)
+        if at_erreur is None:
+            try:
+                depots_at = _commandes.depots_atelier(cfg)
+            except ErreurTrone:
+                depots_at = []
+
     avertissements: list[str] = []
     for source in (
         cfg.chemins_manquants(),
         avert_approb,
         av.get("avertissements") or [],
         arch.get("problemes") or [],
+        avert_atelier,
     ):
         for msg in source:
             if msg not in avertissements:
@@ -1331,8 +1399,11 @@ def _collecter_donnees(
         delegations_figees=figees_dl,
         delegations_terminees=terminees_dl,
         delegations_echouees=echouees_dl,
-        atelier_disponible=_atelier_disponible(),
+        atelier_disponible=at_dispo,
+        commandes_atelier=commandes_at,
+        depots_atelier=depots_at,
         avertissements=avertissements,
+        atelier_erreur=at_erreur,
         enregistrer_lien=enregistrer_lien,
     )
 
@@ -1465,6 +1536,236 @@ def _experiences_en_echec_24h(
     return resultat
 
 
+def _sans_suites_de_points(texte: str) -> str:
+    """Remplace toute suite de deux points ou plus par « … » et retire les points finaux."""
+    return re.sub(r"\.{2,}", "…", texte).rstrip(". ")
+
+
+def _titre_commande(cmd: dict[str, Any]) -> str:
+    """Retourne un titre propre sans chemin, avec repli après nettoyage sur l'id puis 'Commande'."""
+    titre = _sans_suites_de_points(_nettoyer_sans_chemin(cmd.get("titre") or ""))
+    if titre:
+        return titre
+    cid = _sans_suites_de_points(_nettoyer_sans_chemin(cmd.get("id") or ""))
+    if cid:
+        return cid
+    return "Commande"
+
+
+def _raison_courte_commande(cmd: dict[str, Any]) -> str:
+    """Résume la raison d'un blocage de commande en quelques mots propres (sans point final)."""
+    etat = str(cmd.get("etat") or "").strip()
+    if etat == "conflit":
+        return "conflit avec main"
+    if etat == "interrompue":
+        etape = _nettoyer_sans_chemin(cmd.get("etape_interrompue") or "").rstrip(". ")
+        if etape:
+            return f"interrompue ({_tronquer(etape, 18).rstrip('.')})"
+        return "processus interrompu"
+    motif = _sans_suites_de_points(_nettoyer_sans_chemin(cmd.get("motif_echec") or ""))
+    if motif:
+        return _tronquer(motif, 28).rstrip(".")
+    return "erreur d'exécution"
+
+
+def _rang_tri_commande(cmd: dict[str, Any]) -> tuple[int, str]:
+    etat = str(cmd.get("etat") or "").strip()
+    if etat in _ETATS_COMMANDE_ERREUR:
+        prio = 0
+    elif etat in _ETATS_COMMANDE_ATTEND:
+        prio = 1
+    elif etat in _ETATS_COMMANDE_TRAVAILLE:
+        prio = 2
+    elif etat not in _ETATS_COMMANDE_FINAUX:
+        prio = 3
+    else:
+        prio = 4
+    ts = str(cmd.get("modifie_le") or cmd.get("depuis") or cmd.get("cree_le") or "")
+    return (prio, ts)
+
+
+def _item_commande(cmd: dict[str, Any]) -> dict[str, Any]:
+    """Construit un item d'affichage pour une commande de l'Atelier avec ses gestes."""
+    cid = str(cmd.get("id") or "")
+    valide = _est_ident_strict(cid)
+    titre = _titre_commande(cmd)
+    depot = str(cmd.get("depot") or "").strip()
+    etat = str(cmd.get("etat") or "").strip()
+    voie = str(cmd.get("voie") or "normale").strip()
+    rev = cmd.get("revision")
+    rev_int = rev if isinstance(rev, int) and not isinstance(rev, bool) else None
+    actions_possibles = (
+        [str(a) for a in cmd["actions_possibles"]]
+        if isinstance(cmd.get("actions_possibles"), list)
+        else []
+    )
+    prochaine = cmd.get("prochaine_action_massi")
+
+    morceaux: list[str] = []
+    if depot:
+        morceaux.append(depot)
+    morceaux.append(_LIBELLES_ETAT_COMMANDE.get(etat, etat))
+    if voie == "rapide":
+        morceaux.append("voie rapide")
+    if etat in _ETATS_COMMANDE_ERREUR:
+        morceaux.append(_raison_courte_commande(cmd))
+    elif cmd.get("motif_attente"):
+        motif_att = _nettoyer_sans_chemin(cmd.get("motif_attente"))
+        if motif_att:
+            morceaux.append(_tronquer(motif_att, 36))
+    if not valide:
+        morceaux.append("identifiant invalide : actions désactivées")
+
+    def _payload(action_nom: str) -> dict[str, Any]:
+        p: dict[str, Any] = {}
+        if rev_int is not None:
+            p["revision"] = rev_int
+            p["cle_idempotence"] = f"{cid}:{rev_int}:{action_nom}"
+        return p
+
+    gestes: list[dict[str, Any]] = []
+    if valide:
+        geste_voir_spec = {
+            "libelle": "Voir la spec",
+            "fort": False,
+            "action": "voir_spec",
+            "url": f"/api/commandes/{cid}",
+            "titre_commande": titre,
+        }
+        geste_voir_livraison = {
+            "libelle": "Voir la livraison",
+            "fort": False,
+            "action": "voir_livraison",
+            "url": f"/api/commandes/{cid}",
+            "titre_commande": titre,
+        }
+        geste_abandonner = {
+            "libelle": "Abandonner",
+            "fort": False,
+            "action": "abandonner",
+            "url": f"/api/commandes/{cid}/abandonner",
+            "payload": _payload("abandonner"),
+            "confirmer": f"Abandonner la commande « {titre} » ?",
+        }
+
+        if etat == "spec_proposee":
+            gestes.extend(
+                [
+                    {
+                        "libelle": "Valider la spec",
+                        "fort": False,
+                        "action": "valider_spec",
+                        "url": f"/api/commandes/{cid}/valider-spec",
+                        "payload": _payload("valider_spec"),
+                        "confirmer": f"Valider la spec de « {titre} » ? Valider la spec lance la fabrication.",
+                    },
+                    geste_voir_spec,
+                    {
+                        "libelle": "Corriger la spec",
+                        "fort": False,
+                        "action": "corriger_spec",
+                        "url": f"/api/commandes/{cid}/corriger-spec",
+                        "payload": _payload("corriger_spec"),
+                        "demander_remarque": True,
+                        "titre_commande": titre,
+                    },
+                    geste_abandonner,
+                ]
+            )
+        elif etat == "livree":
+            gestes.extend(
+                [
+                    {
+                        "libelle": "Accepter",
+                        "fort": True,
+                        "action": "accepter",
+                        "url": f"/api/commandes/{cid}/accepter",
+                        "payload": _payload("accepter"),
+                        "touch_id": True,
+                    },
+                    geste_voir_livraison,
+                    {
+                        "libelle": "Renvoyer",
+                        "fort": False,
+                        "action": "renvoyer",
+                        "url": f"/api/commandes/{cid}/renvoyer",
+                        "payload": _payload("renvoyer"),
+                        "demander_remarque": True,
+                        "titre_commande": titre,
+                    },
+                    geste_abandonner,
+                ]
+            )
+        elif etat == "en_attente":
+            gestes.extend(
+                [
+                    {
+                        "libelle": "Lancer la fabrication",
+                        "fort": False,
+                        "action": "lancer_fabrication",
+                        "url": f"/api/commandes/{cid}/lancer-fabrication",
+                        "payload": _payload("lancer_fabrication"),
+                        "confirmer": f"Lancer la fabrication de « {titre} » ?",
+                    },
+                    geste_voir_spec,
+                    geste_abandonner,
+                ]
+            )
+        elif etat in {"echec", "conflit", "push_en_attente"}:
+            gestes.extend(
+                [
+                    {
+                        "libelle": "Réessayer",
+                        "fort": False,
+                        "action": "reessayer",
+                        "url": f"/api/commandes/{cid}/reessayer",
+                        "payload": _payload("reessayer"),
+                    },
+                    geste_voir_livraison if etat in {"conflit", "push_en_attente"} else geste_voir_spec,
+                    geste_abandonner,
+                ]
+            )
+        elif etat == "interrompue":
+            gestes.extend(
+                [
+                    {
+                        "libelle": "Reprendre",
+                        "fort": False,
+                        "action": "reprendre",
+                        "url": f"/api/commandes/{cid}/reprendre",
+                        "payload": _payload("reprendre"),
+                    },
+                    geste_voir_spec,
+                    geste_abandonner,
+                ]
+            )
+        elif etat in _ETATS_COMMANDE_TRAVAILLE:
+            gestes.append(geste_voir_spec)
+            if etat != "integration" and (not actions_possibles or "abandonner" in actions_possibles):
+                gestes.append(geste_abandonner)
+        elif etat == "acceptee":
+            gestes.append(geste_voir_livraison)
+        elif etat == "abandonnee":
+            gestes.append(geste_voir_spec)
+
+    return {
+        "id": cid,
+        "quoi": titre,
+        "detail": " · ".join(m for m in morceaux if m),
+        "geste": gestes[0] if gestes else None,
+        "gestes": gestes,
+        "meta": {
+            "type": "commande",
+            "depot": depot,
+            "etat": etat,
+            "voie": voie,
+            "revision": rev_int,
+            "prochaine_action_massi": prochaine,
+            "ident_valide": valide,
+        },
+    }
+
+
 def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
     en_cours, erreurs, termines = _classer_ordres_recents(d.ordres, d.maintenant)
 
@@ -1513,24 +1814,81 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
         )
     lv_items.extend(d.points_ouverts_stations.get("longue-vue", []))
 
-    # 2. Atelier (a-venir tant que le paquet atelier n'est pas disponible)
+    # 2. Atelier (a-venir sans paquet atelier ; erreur si commandes() échoue ; réel sinon)
     nb_idees_nouv = sum(1 for i in d.idees if i.get("etat") == "nouvelle")
-    nb_attentes = len(d.attentes_massi)
-    at_etat = "pret" if d.atelier_disponible else "a-venir"
-    if d.atelier_disponible:
-        at_ligne = "prêt"
-    elif nb_attentes > 0:
-        at_ligne = f"{nb_attentes} {_accord(nb_attentes, 'attente')} de Massi"
-    elif nb_idees_nouv > 0:
-        at_ligne = f"étape 6 · {nb_idees_nouv} {_accord(nb_idees_nouv, 'idée')}"
-    else:
-        at_ligne = "étape 6"
+    at_operationnel = d.atelier_disponible and d.atelier_erreur is None
+    at_trav = 0
+    at_att = 0
+    at_err = 0
     at_items: list[dict[str, Any]] = []
-    for att in d.attentes_massi[:6]:
+
+    if d.atelier_disponible and d.atelier_erreur is not None:
+        at_err = 1
+        at_etat = "erreur"
+        at_ligne = "Atelier indisponible"
         at_items.append(
             {
-                "quoi": att["quoi"],
-                "detail": att["pourquoi"] or "attente de Massi",
+                "quoi": "Atelier indisponible",
+                "detail": _nettoyer_sans_chemin(d.atelier_erreur) or "impossible de lire les commandes",
+                "geste": None,
+                "gestes": [],
+                "meta": {"type": "erreur"},
+            }
+        )
+    elif d.atelier_disponible:
+        cmds = d.commandes_atelier
+        at_trav = sum(1 for c in cmds if str(c.get("etat") or "") in _ETATS_COMMANDE_TRAVAILLE)
+        at_att = sum(1 for c in cmds if str(c.get("etat") or "") in _ETATS_COMMANDE_ATTEND)
+        at_err = sum(1 for c in cmds if str(c.get("etat") or "") in _ETATS_COMMANDE_ERREUR)
+        at_etat = _etat_composite(disponible=True, erreur=at_err, attend=at_att, travaille=at_trav)
+
+        if at_err > 0:
+            at_ligne = f"{at_err} {_accord(at_err, 'commande')} {_accord(at_err, 'bloquée')}"
+        elif at_att > 0:
+            n_spec = sum(1 for c in cmds if str(c.get("etat") or "") == "spec_proposee")
+            n_livr = sum(1 for c in cmds if str(c.get("etat") or "") == "livree")
+            n_push = sum(1 for c in cmds if str(c.get("etat") or "") == "push_en_attente")
+            n_en_att = sum(1 for c in cmds if str(c.get("etat") or "") == "en_attente")
+            if n_spec == at_att:
+                at_ligne = f"{n_spec} {_accord(n_spec, 'spec')} à valider"
+            elif n_livr == at_att:
+                at_ligne = f"{n_livr} {_accord(n_livr, 'livraison')} à accepter"
+            elif n_push == at_att:
+                at_ligne = f"{n_push} {_accord(n_push, 'envoi')} en attente"
+            elif n_en_att == at_att:
+                at_ligne = f"{n_en_att} {_accord(n_en_att, 'commande')} en attente"
+            else:
+                at_ligne = f"{at_att} {_accord(at_att, 'commande')} à décider"
+        elif at_trav > 0:
+            at_ligne = f"{at_trav} {_accord(at_trav, 'commande')} en cours"
+        else:
+            at_ligne = "Prêt : aucune commande."
+
+        cmds_actives = [c for c in cmds if str(c.get("etat") or "") not in _ETATS_COMMANDE_FINAUX]
+        cmds_actives.sort(key=_rang_tri_commande)
+        cmds_acceptees = [c for c in cmds if str(c.get("etat") or "") == "acceptee"]
+        cmds_acceptees.sort(key=_rang_tri_commande, reverse=True)
+        for cmd in cmds_actives:
+            at_items.append(_item_commande(cmd))
+        for cmd in cmds_acceptees[:2]:
+            at_items.append(_item_commande(cmd))
+    else:
+        at_etat = "a-venir"
+        if nb_idees_nouv > 0:
+            at_ligne = f"étape 6 · {nb_idees_nouv} {_accord(nb_idees_nouv, 'idée')}"
+        else:
+            at_ligne = "étape 6"
+
+    attentes_atelier = [att for att in d.attentes_massi if _attente_concerne_atelier(att)]
+    for att in attentes_atelier[:6]:
+        court = _attente_courte(att["quoi"])
+        if not court:
+            continue
+        lib_att = court[0].upper() + court[1:] if court[0].islower() else court
+        at_items.append(
+            {
+                "quoi": lib_att,
+                "detail": _tronquer(att["pourquoi"], 48) if att.get("pourquoi") else "attente de Massi",
                 "geste": None,
                 "gestes": [],
                 "meta": {"type": "attente"},
@@ -1542,6 +1900,18 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
         etat_idee = str(idee.get("etat") or "nouvelle")
         gestes_idee: list[dict[str, Any]] = []
         if valide:
+            if at_operationnel and etat_idee != "classee":
+                gestes_idee.append(
+                    {
+                        "libelle": "Transformer en commande",
+                        "fort": False,
+                        "action": "transformer_idee",
+                        "payload": {
+                            "idee_id": iid,
+                            "texte": str(idee.get("texte") or ""),
+                        },
+                    }
+                )
             if etat_idee != "retenue":
                 gestes_idee.append(
                     {
@@ -1569,7 +1939,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
                 "detail": etat_idee if valide else f"{etat_idee} · identifiant invalide",
                 "geste": gestes_idee[0] if gestes_idee else None,
                 "gestes": gestes_idee,
-                "meta": {"etat": etat_idee, "ident_valide": valide},
+                "meta": {"type": "idee", "etat": etat_idee, "ident_valide": valide},
             }
         )
     at_items.extend(d.points_ouverts_stations.get("atelier", []))
@@ -2029,6 +2399,9 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
             etat=at_etat,
             ligne=at_ligne,
             items=at_items,
+            travaille=at_trav,
+            attend=at_att,
+            erreur=at_err,
         ),
         "marteau": _pack(
             "marteau",
@@ -2098,6 +2471,16 @@ def _construire_flux(d: _DonneesVue) -> list[list[str]]:
         if o.get("type") == "banc":
             _ajouter("banc", "enclume")
 
+    # Commandes Atelier activement en cours
+    for cmd in d.commandes_atelier:
+        etat_c = str(cmd.get("etat") or "")
+        if etat_c == "en_fabrication":
+            _ajouter("atelier", "marteau")
+        elif etat_c == "verification":
+            _ajouter("marteau", "enclume")
+        elif etat_c == "integration":
+            _ajouter("atelier", "archives")
+
     return couples
 
 
@@ -2140,7 +2523,47 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
         )
         rang_insertion += 1
 
-    # ── 1. BLOCAGES (Règle 2 uniquement : ordres en erreur, Enclume, délégations échouées ou figées)
+    # ── 1. BLOCAGES (Règle 2 : Atelier indisponible, commandes bloquées, ordres en erreur, Enclume, délégations échouées ou figées)
+    if d.atelier_disponible and d.atelier_erreur is not None:
+        _ajouter_seg(
+            "blocage",
+            texte="L'Atelier est indisponible",
+            suite=" : vérifie le paquet ou la config.",
+            station="atelier",
+            lies=["atelier"],
+            resume_ensuite="Atelier indisponible",
+            cle="atelier:blocage:indisponible",
+        )
+
+    cmds_bloquees = [
+        c for c in d.commandes_atelier if str(c.get("etat") or "") in _ETATS_COMMANDE_ERREUR
+    ]
+    if cmds_bloquees:
+        if len(cmds_bloquees) == 1:
+            c0 = cmds_bloquees[0]
+            titre_b = _tronquer(_titre_commande(c0), 26)
+            raison_b = _raison_courte_commande(c0)
+            _ajouter_seg(
+                "blocage",
+                texte=f"« {titre_b} » est bloquée",
+                suite=f" : {raison_b}.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"« {titre_b} » bloquée : {raison_b}",
+                cle="atelier:blocage",
+            )
+        else:
+            n_b = len(cmds_bloquees)
+            _ajouter_seg(
+                "blocage",
+                texte=f"{_nombre_fr(n_b, feminin=True)} commandes sont bloquées",
+                suite=" dans l'Atelier : vérifie ou réessaie.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"{n_b} commandes bloquées dans l'Atelier",
+                cle="atelier:blocage",
+            )
+
     banc_err = [o for o in erreurs if o.get("type") == "banc"]
     exp_err = _experiences_en_echec_24h(d, banc_err)
     nb_enclume_err = len(banc_err) + len(exp_err)
@@ -2257,7 +2680,108 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
                 cle="marteau:blocage:figees",
             )
 
-    # ── 2. DÉCISIONS POUR MASSI (Règle 3 : Banc, Archives, attentes.md ; jamais délégations terminées)
+    # ── 2. DÉCISIONS POUR MASSI (Règle 3 : Atelier, Banc, Archives, attentes.md ; jamais délégations terminées)
+    cmds_livrees = [c for c in d.commandes_atelier if str(c.get("etat") or "") == "livree"]
+    cmds_spec = [c for c in d.commandes_atelier if str(c.get("etat") or "") == "spec_proposee"]
+    cmds_en_attente = [c for c in d.commandes_atelier if str(c.get("etat") or "") == "en_attente"]
+    cmds_push = [c for c in d.commandes_atelier if str(c.get("etat") or "") == "push_en_attente"]
+
+    if cmds_livrees:
+        if len(cmds_livrees) == 1:
+            titre_l = _tronquer(_titre_commande(cmds_livrees[0]), 30)
+            _ajouter_seg(
+                "decision",
+                texte=f"« {titre_l} » est livrée",
+                suite=" : regarde et accepte.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"« {titre_l} » livrée à accepter",
+                cle="atelier:decision:livree",
+            )
+        else:
+            n_l = len(cmds_livrees)
+            _ajouter_seg(
+                "decision",
+                texte=f"{_nombre_fr(n_l, feminin=True)} commandes sont livrées",
+                suite=" : regarde et accepte.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"{n_l} commandes livrées à accepter",
+                cle="atelier:decision:livree",
+            )
+
+    if cmds_spec:
+        if len(cmds_spec) == 1:
+            titre_s = _tronquer(_titre_commande(cmds_spec[0]), 32)
+            _ajouter_seg(
+                "decision",
+                texte=f"La spec de « {titre_s} »",
+                suite=" attend ta validation.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"spec de « {titre_s} » à valider",
+                cle="atelier:decision:spec",
+            )
+        else:
+            n_s = len(cmds_spec)
+            _ajouter_seg(
+                "decision",
+                texte=f"{_nombre_fr(n_s, feminin=True)} specs",
+                suite=" attendent ta validation.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"{n_s} specs à valider dans l'Atelier",
+                cle="atelier:decision:spec",
+            )
+
+    if cmds_en_attente:
+        if len(cmds_en_attente) == 1:
+            titre_ea = _tronquer(_titre_commande(cmds_en_attente[0]), 26)
+            _ajouter_seg(
+                "decision",
+                texte=f"« {titre_ea} » attend dans l'Atelier",
+                suite=" : relance la fabrication.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"« {titre_ea} » attend dans l'Atelier",
+                cle="atelier:decision:en_attente",
+            )
+        else:
+            n_ea = len(cmds_en_attente)
+            _ajouter_seg(
+                "decision",
+                texte=f"{_nombre_fr(n_ea, feminin=True)} commandes attendent dans l'Atelier",
+                suite=" : relance la fabrication.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"{n_ea} commandes attendent dans l'Atelier",
+                cle="atelier:decision:en_attente",
+            )
+
+    if cmds_push:
+        if len(cmds_push) == 1:
+            titre_p = _tronquer(_titre_commande(cmds_push[0]), 28)
+            _ajouter_seg(
+                "decision",
+                texte=f"L'envoi de « {titre_p} »",
+                suite=" attend un nouvel essai.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"envoi de « {titre_p} » en attente",
+                cle="atelier:decision:push",
+            )
+        else:
+            n_p = len(cmds_push)
+            _ajouter_seg(
+                "decision",
+                texte=f"{_nombre_fr(n_p, feminin=False)} envois",
+                suite=" attendent un nouvel essai dans l'Atelier.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"{n_p} envois en attente dans l'Atelier",
+                cle="atelier:decision:push",
+            )
+
     cartes_a_decider = [c for c in d.cartes if c.etat == "a_decider"]
     cartes_a_classer = [c for c in d.cartes if c.etat in {"obsolete", "deja_champion"}]
     arch = d.archives
@@ -2351,10 +2875,12 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             )
         else:
             n_att = len(d.attentes_massi)
+            court = _attente_courte(d.attentes_massi[0]["quoi"])
+            n_autres = n_att - 1
             _ajouter_seg(
                 "decision",
-                texte=f"{_nombre_fr(n_att, feminin=True)} attentes",
-                suite=" demandent ta décision.",
+                texte=f"À faire : {court}",
+                suite=f" (et {n_autres} {_accord(n_autres, 'autre')}).",
                 station="atelier",
                 lies=["atelier"],
                 resume_ensuite=f"{n_att} attentes pour toi",
@@ -2386,6 +2912,47 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
 
     # ── 3. TRAVAIL EN COURS (priorité basse) ─────────────────────────────────
     travail_candidats_resume: list[str] = []
+    cmds_travail = [
+        c for c in d.commandes_atelier if str(c.get("etat") or "") in _ETATS_COMMANDE_TRAVAILLE
+    ]
+    if cmds_travail:
+        if len(cmds_travail) == 1:
+            ct = cmds_travail[0]
+            titre_ct = _tronquer(_titre_commande(ct), 26)
+            etat_ct = str(ct.get("etat") or "")
+            phase_ct = _PHASE_TRAVAIL_COMMANDE.get(etat_ct, "est en cours")
+            lies_ct = ["atelier"]
+            if etat_ct == "en_fabrication":
+                lies_ct.append("marteau")
+            elif etat_ct == "verification":
+                lies_ct.append("enclume")
+            resume_ct = f"« {titre_ct} » {phase_ct}"
+            travail_candidats_resume.append(resume_ct)
+            if a_blocage_ou_decision:
+                _ajouter_seg(
+                    "travail",
+                    texte=f"« {titre_ct} » {phase_ct}",
+                    suite=" dans l'Atelier.",
+                    station="atelier",
+                    lies=lies_ct,
+                    resume_ensuite=resume_ct,
+                    cle="atelier:travail",
+                )
+        else:
+            n_ct = len(cmds_travail)
+            resume_ct = f"{n_ct} commandes en cours dans l'Atelier"
+            travail_candidats_resume.append(resume_ct)
+            if a_blocage_ou_decision:
+                _ajouter_seg(
+                    "travail",
+                    texte=f"{_nombre_fr(n_ct, feminin=True)} commandes",
+                    suite=" tournent dans l'Atelier.",
+                    station="atelier",
+                    lies=["atelier"],
+                    resume_ensuite=resume_ct,
+                    cle="atelier:travail",
+                )
+
     if d.delegations_en_cours:
         if len(d.delegations_en_cours) == 1:
             dl = d.delegations_en_cours[0]
@@ -2471,7 +3038,24 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
 
     if not a_blocage_ou_decision:
         # Jour calme : « Rien ne t'attend. … » (Règle 5)
-        if d.delegations_en_cours:
+        if cmds_travail:
+            n_ct = len(cmds_travail)
+            t_calme, s_calme = _segment_borne(
+                "Rien ne t'attend.",
+                f" L'Atelier travaille : {n_ct} {_accord(n_ct, 'commande')} en cours.",
+            )
+            segments = [
+                {
+                    "cle": "atelier:information",
+                    "texte": t_calme,
+                    "suite": s_calme,
+                    "station": "atelier",
+                    "type": "information",
+                    "lies": ["atelier"],
+                }
+            ]
+            debordement_ensuite.extend(travail_candidats_resume[:1])
+        elif d.delegations_en_cours:
             n_dl = len(d.delegations_en_cours)
             t_calme, s_calme = _segment_borne(
                 "Rien ne t'attend.",
@@ -2766,10 +3350,18 @@ def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:
 
     # 4. Marqueur « maintenant » (toujours présent)
     en_cours, _err, _term = _classer_ordres_recents(d.ordres, d.maintenant)
+    cmds_travail_rail = [
+        c for c in d.commandes_atelier if str(c.get("etat") or "") in _ETATS_COMMANDE_TRAVAILLE
+    ]
     if d.delegations_en_cours:
         dl0 = d.delegations_en_cours[0]
         quoi_now = _tronquer(f"{dl0['agent']} : {dl0['titre']}", _RAIL_QUOI_MAX)
         station_now: str | None = "marteau"
+    elif cmds_travail_rail:
+        ct0 = cmds_travail_rail[0]
+        titre_ct0 = _titre_commande(ct0)
+        quoi_now = _tronquer(f"Atelier : {titre_ct0}", _RAIL_QUOI_MAX)
+        station_now = "atelier"
     elif en_cours:
         o0 = en_cours[0]
         quoi_now = _tronquer(f"En cours : {_libelle_ordre_humain(o0)}", _RAIL_QUOI_MAX)
@@ -2871,6 +3463,8 @@ def vue(
         "arbitre": arb,
         "rail": rl,
         "idees": d.idees,
+        "atelier_disponible": d.atelier_disponible and d.atelier_erreur is None,
+        "depots_atelier": [] if d.atelier_erreur is not None else d.depots_atelier,
         "approbations_ids": [c.id for c in d.cartes],
         "options_ordres": d.options_ordres,
         "feuille_de_route": _construire_feuille_de_route(d.avancement),
