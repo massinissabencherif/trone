@@ -288,3 +288,12 @@ def env_trone(tmp_path: Path, cle_ed25519: tuple[Path, str, str]) -> dict[str, A
         "cle_publique": cle_publique,
         "principal": principal,
     }
+
+
+@pytest.fixture(autouse=True)
+def _git_local_autorise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dans l'Enclume, `GIT_ALLOW_PROTOCOL=https` interdit les dépôts locaux (`file`).
+
+    Les tests poussent vers des dépôts nus temporaires : on lève cette restriction pour eux seuls.
+    """
+    monkeypatch.delenv("GIT_ALLOW_PROTOCOL", raising=False)
