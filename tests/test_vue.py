@@ -1499,3 +1499,15 @@ def test_retours_massi_sessions_claude_echecs_rattrapes_attentes_et_rail(env_tro
     crans = [c["quoi"] for c in vue["rail"] if c.get("cle", "").startswith("rail:delegation:")]
     assert crans and all(not c.startswith(("Codex", "Antigravity")) for c in crans)
     assert any(c.endswith(": livré") for c in crans)
+
+
+def test_dossier_termine_d_un_autre_agent_n_est_pas_une_delegation(env_trone: dict[str, Any]) -> None:
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    for heure, ok in (("1700", True), ("1710", False)):
+        _creer_dossier_delegation(depot / ".equipe", f"2026-12-18-{heure}-claude-essai-{heure}",
+            resultat={"ok": ok, "raison": None if ok else "x", "agent": "claude", "mode": "developpement",
+                      "chantier": "essai", "titre": f"essai {heure}", "duree_s": 60})
+    vue = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    tout = json.dumps([vue["stations"]["marteau"], vue["rail"], vue["arbitre"]], ensure_ascii=False)
+    assert "essai 1700" not in tout and "essai 1710" not in tout

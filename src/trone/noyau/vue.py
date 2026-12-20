@@ -1000,6 +1000,8 @@ def _charger_delegations(
     for nom, info in dossiers.items():
         if not info["a_resultat"]:
             continue
+        if str(info.get("agent") or "").casefold() not in _AGENTS_DELEGUES:
+            continue
         fin_dt = info["fin_dt"]
         if fin_dt is None or fin_dt < fenetre_debut or fin_dt > fenetre_fin:
             continue
@@ -1025,6 +1027,8 @@ def _charger_delegations(
 
     # Anciennes délégations fermées (`inactif`) ayant un rapport.md (sans resultat.json)
     for sess in sessions_fermees:
+        if str(sess.get("agent_cf") or "") not in _AGENTS_DELEGUES:
+            continue
         dos = _associer_dossier_session(sess, dossiers)
         if dos is None or dos["nom"] in dossiers_vus or not dos["a_rapport"] or not dos["titre"]:
             continue
