@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sys
 import textwrap
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -26,6 +28,7 @@ def installer_faux_atelier(
     erreurs_par_action: dict[str, dict[str, Any]] | None = None,
     details_par_id: dict[str, dict[str, Any]] | None = None,
     delai_accepter_s: float = 0.0,
+    delai_fabrication_s: float = 0.0,
 ) -> Path:
     """Fabrique un faux paquet `atelier` isolé dans `racine_src` (aucun vrai appel Atelier)."""
     pkg = racine_src / "atelier"
@@ -38,6 +41,7 @@ def installer_faux_atelier(
         "details": details_par_id or {},
         "appels": [],
         "delai_accepter_s": delai_accepter_s,
+        "delai_fabrication_s": delai_fabrication_s,
     }
     etat_fichier.write_text(json.dumps(etat_initial, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -226,7 +230,15 @@ def installer_faux_atelier(
                 return _transition("corriger_spec", commande_id, "spec_en_cours", revision=revision, extra_appel={{"remarque": remarque, "cle_idempotence": cle_idempotence}})
 
             def lancer_fabrication(cfg, commande_id, *, revision=None, cle_idempotence=None, lancer_travailleur=True):
-                return _transition("lancer_fabrication", commande_id, "en_fabrication", revision=revision, extra_appel={{"cle_idempotence": cle_idempotence}})
+                delai = float(_lire().get("delai_fabrication_s", 0.0))
+                return _transition(
+                    "lancer_fabrication",
+                    commande_id,
+                    "en_fabrication",
+                    revision=revision,
+                    extra_appel={{"cle_idempotence": cle_idempotence, "lancer_travailleur": lancer_travailleur}},
+                    delai_s=delai,
+                )
 
             def accepter(cfg, commande_id, *, revision=None, cle_idempotence=None, lanceur_enclume=None, lancer_travailleur=False):
                 delai = float(_lire().get("delai_accepter_s", 0.0))
@@ -337,12 +349,14 @@ def test_adaptateur_noyau_actions_et_erreurs_atelier_conservent_leur_code(
     assert rap["voie"] == "rapide"
     assert rap["etat"] == "plan_en_cours"
 
-    # Transitions
-    assert noyau.valider_spec(cfg, "cmd-spec", revision=2)["etat"] == "en_attente"
-    assert noyau.lancer_fabrication(cfg, "cmd-spec", revision=3)["etat"] == "en_fabrication"
+    # Transitions (valider_spec enchaîne lancer_fabrication -> en_fabrication, rev 2 -> 3 -> 4)
+    res_val = noyau.valider_spec(cfg, "cmd-spec", revision=2)
+    assert res_val["etat"] == "en_fabrication"
+    assert res_val["revision"] == 4
     assert noyau.corriger_spec(cfg, "cmd-spec", "Préciser le périmètre", revision=4)["etat"] == "spec_en_cours"
     assert noyau.renvoyer(cfg, "cmd-livr", "Manque un test", revision=5)["etat"] == "en_attente"
-    assert noyau.accepter(cfg, "cmd-livr", revision=6)["etat"] == "acceptee"
+    assert noyau.lancer_fabrication(cfg, "cmd-livr", revision=6)["etat"] == "en_fabrication"
+    assert noyau.accepter(cfg, "cmd-livr", revision=7)["etat"] == "acceptee"
     assert noyau.reessayer(cfg, "cmd-err", revision=3)["etat"] == "en_attente"
     assert noyau.reprendre(cfg, "cmd-int", revision=4)["etat"] == "en_fabrication"
     assert noyau.abandonner(cfg, "cmd-err", motif="obsolète", revision=4)["etat"] == "abandonnee"
@@ -562,3 +576,399 @@ def test_config_atelier_depuis_racine_depot(env_trone: dict[str, Any], tmp_path:
     cfg = replace(env_trone["cfg"], atelier=racine_depot)
     assert noyau.atelier_disponible(cfg) is True
     assert len(noyau.commandes(cfg)) == 1
+
+
+# ── Corrections après relecture (TDD) ─────────────────────────────────────────
+
+
+def test_confinement_import_piege_sys_path_jamais_execute(
+    env_trone: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point 1 : un paquet `atelier` piège placé plus tôt dans `sys.path` n'est jamais exécuté."""
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(
+        cfg.atelier,
+        commandes_initiales=[_cmd("cmd-ok", "Commande légitime", "spec_proposee")],
+        depots=["trone"],
+    )
+
+    piege_racine = tmp_path / "piege-sys-path"
+    piege_pkg = piege_racine / "atelier"
+    piege_pkg.mkdir(parents=True, exist_ok=True)
+    temoin = tmp_path / "temoin-piege-sys-path.txt"
+    code_piege = f"from pathlib import Path\nPath({str(temoin)!r}).write_text('EXECUTE', encoding='utf-8')\n"
+    (piege_pkg / "__init__.py").write_text(code_piege, encoding="utf-8")
+    (piege_pkg / "interface.py").write_text(code_piege, encoding="utf-8")
+    (piege_pkg / "config.py").write_text(code_piege, encoding="utf-8")
+
+    # Cas critique : piege_racine est en index 0 ET cfg.atelier est déjà plus loin dans sys.path
+    monkeypatch.setattr(sys, "path", [str(piege_racine), str(cfg.atelier.resolve()), *sys.path])
+
+    liste = noyau.commandes(cfg)
+    assert [c["id"] for c in liste] == ["cmd-ok"]
+    assert noyau.depots_atelier(cfg) == ["trone"]
+    assert not temoin.exists(), "Le paquet piège dans sys.path a été exécuté !"
+
+    # Cas config.py absent dans le vrai paquet mais présent dans le piège
+    (cfg.atelier / "atelier" / "config.py").unlink()
+    for nom in [k for k in list(sys.modules) if k == "atelier" or k.startswith("atelier.")]:
+        sys.modules.pop(nom, None)
+    _ = noyau.depots_atelier(cfg)
+    assert not temoin.exists(), "Le atelier/config.py piège a été exécuté !"
+
+
+def test_confinement_import_piege_sys_modules_refuse(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    """Point 1 : un module `atelier` ou `atelier.*` déjà dans `sys.modules` hors racine est refusé."""
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(cfg.atelier, commandes_initiales=[_cmd("c1", "Ok", "spec_proposee")])
+
+    faux_mod = ModuleType("atelier")
+    faux_mod.__file__ = str(tmp_path / "ailleurs" / "atelier" / "__init__.py")
+    sys.modules["atelier"] = faux_mod
+
+    with pytest.raises(ErreurTrone) as exc:
+        noyau.commandes(cfg)
+    assert exc.value.code == "ATELIER_INDISPONIBLE"
+
+    # Idem pour un sous-module `atelier.interface` déjà injecté depuis un autre chemin
+    sys.modules.pop("atelier", None)
+    faux_iface = ModuleType("atelier.interface")
+    faux_iface.__file__ = str(tmp_path / "ailleurs" / "atelier" / "interface.py")
+    sys.modules["atelier.interface"] = faux_iface
+
+    with pytest.raises(ErreurTrone) as exc2:
+        noyau.commandes(cfg)
+    assert exc2.value.code == "ATELIER_INDISPONIBLE"
+
+
+def test_confinement_import_sans_init_py_refuse(env_trone: dict[str, Any]) -> None:
+    """Point 1 : un répertoire `atelier/` sans `__init__.py` (namespace package) est refusé."""
+    cfg = env_trone["cfg"]
+    pkg = cfg.atelier / "atelier"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "interface.py").write_text("def commandes(cfg=None):\n    return {'version_api': 1, 'ok': True, 'donnees': []}\n", encoding="utf-8")
+
+    assert noyau.atelier_disponible(cfg) is False
+    with pytest.raises(ErreurTrone) as exc:
+        noyau.commandes(cfg)
+    assert exc.value.code == "ATELIER_INDISPONIBLE"
+
+
+def test_confinement_import_lien_symbolique_sortant_refuse(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    """Point 1 : tout lien symbolique sortant de la racine configurée est refusé."""
+    cfg = env_trone["cfg"]
+    exterieur = tmp_path / "exterieur"
+    exterieur.mkdir(parents=True, exist_ok=True)
+    temoin = tmp_path / "temoin-symlink.txt"
+    code_ext = (
+        f"from pathlib import Path\n"
+        f"Path({str(temoin)!r}).write_text('SYMLINK', encoding='utf-8')\n"
+        f"def commandes(cfg=None):\n"
+        f"    return {{'version_api': 1, 'ok': True, 'donnees': []}}\n"
+    )
+    (exterieur / "init_ext.py").write_text(code_ext, encoding="utf-8")
+    (exterieur / "iface_ext.py").write_text(code_ext, encoding="utf-8")
+    (exterieur / "cfg_ext.py").write_text(code_ext, encoding="utf-8")
+
+    # 1. Lien symbolique sur interface.py
+    pkg = cfg.atelier / "atelier"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "interface.py").symlink_to(exterieur / "iface_ext.py")
+    assert noyau.atelier_disponible(cfg) is False
+    with pytest.raises(ErreurTrone) as exc1:
+        noyau.commandes(cfg)
+    assert exc1.value.code == "ATELIER_INDISPONIBLE"
+    assert not temoin.exists()
+
+    # 2. Lien symbolique sur __init__.py
+    (pkg / "interface.py").unlink()
+    (pkg / "interface.py").write_text("def commandes(cfg=None): return {'version_api': 1, 'ok': True, 'donnees': []}\n", encoding="utf-8")
+    (pkg / "__init__.py").unlink()
+    (pkg / "__init__.py").symlink_to(exterieur / "init_ext.py")
+    assert noyau.atelier_disponible(cfg) is False
+    assert not temoin.exists()
+
+    # 3. Lien symbolique sur config.py -> jamais exécuté par depots_atelier
+    (pkg / "__init__.py").unlink()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "config.py").symlink_to(exterieur / "cfg_ext.py")
+    assert noyau.atelier_disponible(cfg) is True
+    _ = noyau.depots_atelier(cfg)
+    assert not temoin.exists()
+
+    # 4. Lien symbolique sur le dossier atelier/ entier
+    racine_sym = tmp_path / "racine-sym"
+    racine_sym.mkdir(parents=True, exist_ok=True)
+    pkg_ext = exterieur / "vrai_pkg"
+    pkg_ext.mkdir(parents=True, exist_ok=True)
+    (pkg_ext / "__init__.py").write_text(code_ext, encoding="utf-8")
+    (pkg_ext / "interface.py").write_text(code_ext, encoding="utf-8")
+    (racine_sym / "atelier").symlink_to(pkg_ext)
+    cfg_sym = replace(cfg, atelier=racine_sym)
+    assert noyau.atelier_disponible(cfg_sym) is False
+    assert not temoin.exists()
+
+
+def test_confinement_import_controle_post_import_purge_sys_modules(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    """Point 1 : si un module atelier.* résout hors racine après import, purge sys.modules et lève ATELIER_INDISPONIBLE."""
+    cfg = env_trone["cfg"]
+    pkg = cfg.atelier / "atelier"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    hors_racine = tmp_path / "hors-racine" / "config.py"
+    (pkg / "interface.py").write_text(
+        textwrap.dedent(
+            f"""
+            import sys
+            from types import ModuleType
+            m = ModuleType("atelier.config")
+            m.__file__ = {str(hors_racine)!r}
+            sys.modules["atelier.config"] = m
+            def commandes(cfg=None):
+                return {{"version_api": 1, "ok": True, "donnees": []}}
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ErreurTrone) as exc:
+        noyau.commandes(cfg)
+    assert exc.value.code == "ATELIER_INDISPONIBLE"
+    assert "atelier" not in sys.modules
+    assert "atelier.interface" not in sys.modules
+    assert "atelier.config" not in sys.modules
+
+
+def test_valider_spec_enchaine_lancer_fabrication_et_confirmation_exacte(
+    env_trone: dict[str, Any],
+) -> None:
+    """Point 2 : « Valider la spec » enchaîne `lancer_fabrication` et porte la confirmation exacte."""
+    cfg = env_trone["cfg"]
+    etat_fichier = installer_faux_atelier(
+        cfg.atelier,
+        commandes_initiales=[_cmd("cmd-s1", "Zone Commandes", "spec_proposee", revision=2)],
+    )
+
+    # Texte de confirmation exact sur le geste Valider la spec
+    sts = noyau.stations(cfg, maintenant=MAINTENANT_REF)
+    item = next(it for it in sts["atelier"]["items"] if it.get("id") == "cmd-s1")
+    geste_val = next(g for g in item["gestes"] if g["action"] == "valider_spec")
+    assert "Valider la spec lance la fabrication." in geste_val["confirmer"]
+
+    # Appel : valider_spec puis lancer_fabrication avec révision incrémentée et travailleur arrière-plan
+    res = noyau.valider_spec(cfg, "cmd-s1", revision=2)
+    assert res["etat"] == "en_fabrication"
+    assert res["revision"] == 4
+    assert res["fabrication_lancee"] is True
+
+    appels = json.loads(etat_fichier.read_text(encoding="utf-8"))["appels"]
+    actions = [a["action"] for a in appels]
+    assert actions[-2:] == ["valider_spec", "lancer_fabrication"]
+    assert appels[-2]["revision"] == 2
+    assert appels[-1]["revision"] == 3
+    assert appels[-1]["lancer_travailleur"] is True
+
+    # Si valider_spec échoue (ex. révision périmée), lancer_fabrication n'est PAS appelé
+    nb_avant = len(appels)
+    with pytest.raises(ErreurTrone) as exc:
+        noyau.valider_spec(cfg, "cmd-s1", revision=999)
+    assert exc.value.code == "REVISION_PERIMEE"
+    appels_apres = json.loads(etat_fichier.read_text(encoding="utf-8"))["appels"]
+    assert [a["action"] for a in appels_apres[nb_avant:]] == ["valider_spec"]
+
+
+def test_valider_spec_echec_lancement_laisse_en_attente_visible(
+    env_trone: dict[str, Any],
+) -> None:
+    """Point 2 : si `lancer_fabrication` échoue après `valider_spec`, la commande reste visible en `en_attente`."""
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(
+        cfg.atelier,
+        commandes_initiales=[_cmd("cmd-q1", "Refonte filtres", "spec_proposee", revision=1)],
+        erreurs_par_action={
+            "lancer_fabrication": {
+                "code": "ERREUR_QUOTAS",
+                "message": "Quotas dépassés, fabrication en attente.",
+            }
+        },
+    )
+
+    res = noyau.valider_spec(cfg, "cmd-q1", revision=1)
+    assert res["etat"] == "en_attente"
+    assert res["fabrication_lancee"] is False
+    assert res["erreur_lancement"]["code"] == "ERREUR_QUOTAS"
+
+    v = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    st = v["stations"]["atelier"]
+    assert st["etat"] == "attend"
+    assert st["attend"] == 1
+    item = next(it for it in st["items"] if it.get("id") == "cmd-q1")
+    assert item["geste"]["action"] == "lancer_fabrication"
+    assert item["geste"]["libelle"] == "Lancer la fabrication"
+
+    seg0 = v["arbitre"]["segments"][0]
+    phrase = seg0["texte"] + seg0["suite"]
+    assert seg0["type"] == "decision"
+    assert seg0["station"] == "atelier"
+    assert "Rien ne t'attend." not in phrase
+    assert phrase == "« Refonte filtres » attend dans l'Atelier : relance la fabrication."
+    assert len(phrase) <= 80
+
+
+def test_en_attente_station_et_arbitre_singulier_et_pluriel(env_trone: dict[str, Any]) -> None:
+    """Point 2 : une ou plusieurs commandes en `en_attente` ne sont jamais muettes."""
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(
+        cfg.atelier,
+        commandes_initiales=[
+            _cmd("cmd-att-1", "Passe 2", "en_attente", revision=4),
+            _cmd("cmd-att-2", "Mode vocal", "en_attente", revision=2),
+        ],
+    )
+    v = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    st = v["stations"]["atelier"]
+    assert st["etat"] == "attend"
+    assert st["attend"] == 2
+    assert st["ligne"] == "2 commandes en attente"
+
+    seg0 = v["arbitre"]["segments"][0]
+    phrase = seg0["texte"] + seg0["suite"]
+    assert seg0["type"] == "decision"
+    assert "Rien ne t'attend." not in phrase
+    assert phrase == "Deux commandes attendent dans l'Atelier : relance la fabrication."
+    assert len(phrase) <= 80
+
+
+def test_arbitre_titre_chemin_seul_sans_guillemets_vides_et_raison_sans_double_point(
+    env_trone: dict[str, Any],
+) -> None:
+    """Point 3 : titre réduit à un chemin -> repli après nettoyage ; raison finissant par `.` -> jamais `..`."""
+    cfg = env_trone["cfg"]
+
+    for etat, cid, extra in (
+        ("echec", "cmd-err-path", {"motif_echec": "tests unitaires en échec."}),
+        ("livree", "cmd-livr-path", {}),
+        ("spec_proposee", "cmd-spec-path", {}),
+        ("en_attente", "cmd-att-path", {}),
+        ("push_en_attente", "cmd-push-path", {}),
+    ):
+        installer_faux_atelier(
+            cfg.atelier,
+            commandes_initiales=[_cmd(cid, "/tmp/chemin/seul.py", etat, **extra)],
+        )
+        arb = noyau.arbitre(cfg, maintenant=MAINTENANT_REF)
+        phrase = arb["segments"][0]["texte"] + arb["segments"][0]["suite"]
+        assert "«  »" not in phrase and "« »" not in phrase, f"Guillemets vides pour {etat}: {phrase!r}"
+        assert cid in phrase, f"Identifiant {cid} absent pour {etat}: {phrase!r}"
+        assert ".." not in phrase, f"Double point pour {etat}: {phrase!r}"
+        assert len(phrase) <= 80
+
+    # Travail en cours avec titre réduit à un chemin (rail + arbitre)
+    installer_faux_atelier(
+        cfg.atelier,
+        commandes_initiales=[
+            _cmd("cmd-trav-path", "/Users/massi/foo.py", "en_fabrication"),
+            _cmd("cmd-spec-ok", "Autre spec", "spec_proposee"),
+        ],
+    )
+    v = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    toutes_phrases = " ".join(s["texte"] + s["suite"] for s in v["arbitre"]["segments"])
+    assert "«  »" not in toutes_phrases and "« »" not in toutes_phrases
+    assert any("cmd-trav-path" in c["quoi"] for c in v["rail"])
+
+
+def test_station_atelier_clarte_attentes_filtrees_courtes_commandes_d_abord_et_libelle_pret(
+    env_trone: dict[str, Any],
+) -> None:
+    """Point 4 : station Atelier affiche attentes courtes filtrées, commandes d'abord, libellé prêt clair."""
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(cfg.atelier, commandes_initiales=[], depots=["trone"])
+    (cfg.hub / "attentes.md").write_text(
+        "# Attentes\n\n"
+        "- Finir les tests du Trône (v0.1 en place) : « Enregistrer · Touch ID » — urgent\n"
+        "- Valider le budget mensuel du Livre\n"
+        "- Relire la première commande de l'Atelier (v1 complète) : détails très longs — 5 min\n",
+        encoding="utf-8",
+    )
+    noyau.noter_idee(cfg, "Idée de démonstration")
+
+    # 1. Aucune commande : libellé = « Prêt : aucune commande. », seules les attentes Atelier/commandes en forme courte
+    v0 = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    st0 = v0["stations"]["atelier"]
+    assert st0["etat"] == "pret"
+    assert st0["ligne"] == "Prêt : aucune commande."
+    assert "attente" not in st0["ligne"].casefold()
+
+    att_items = [it for it in st0["items"] if (it.get("meta") or {}).get("type") == "attente"]
+    assert len(att_items) == 1
+    assert "(v1 complète)" not in att_items[0]["quoi"]
+    assert "détails très longs" not in att_items[0]["quoi"]
+    assert "commande" in att_items[0]["quoi"].casefold() or "atelier" in att_items[0]["quoi"].casefold()
+    assert len(att_items[0]["quoi"]) <= 40
+    # Les attentes hors Atelier ne polluent pas la station Atelier
+    tous_quois = " ".join(it["quoi"] for it in st0["items"])
+    assert "budget mensuel" not in tous_quois
+    assert "tests du Trône" not in tous_quois
+
+    # 2. Avec une commande en cours : libellé = nombre de commandes en cours, commande EN PREMIER avant attentes et idées
+    installer_faux_atelier(
+        cfg.atelier,
+        commandes_initiales=[_cmd("cmd-run", "Zone Commandes", "en_fabrication")],
+        depots=["trone"],
+    )
+    v1 = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    st1 = v1["stations"]["atelier"]
+    assert st1["ligne"] == "1 commande en cours"
+    assert st1["items"][0]["id"] == "cmd-run"
+    assert st1["items"][0]["quoi"] == "Zone Commandes"
+    assert "en fabrication" in st1["items"][0]["detail"]
+    types_ordre = [(it.get("meta") or {}).get("type") for it in st1["items"]]
+    assert types_ordre.index("commande") < types_ordre.index("attente") < types_ordre.index("idee")
+
+
+def test_arbitre_pluriel_envois_masculin(env_trone: dict[str, Any]) -> None:
+    """Point 5 : pluriel masculin sur « envois » (feminin=False)."""
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(
+        cfg.atelier,
+        commandes_initiales=[
+            _cmd("p1", "Envoi A", "push_en_attente"),
+            _cmd("p2", "Envoi B", "push_en_attente"),
+        ],
+    )
+    arb = noyau.arbitre(cfg, maintenant=MAINTENANT_REF)
+    phrase = arb["segments"][0]["texte"] + arb["segments"][0]["suite"]
+    assert phrase == "Deux envois attendent un nouvel essai dans l'Atelier."
+    assert len(phrase) <= 80
+
+
+def test_atelier_disponible_mais_commandes_indisponible_etat_erreur_et_formulaire_desactive(
+    env_trone: dict[str, Any],
+) -> None:
+    """Point 5 : si `commandes(cfg)` lève `ATELIER_INDISPONIBLE` malgré `atelier_disponible`, station en erreur et formulaire désactivé."""
+    cfg = env_trone["cfg"]
+    pkg = cfg.atelier / "atelier"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    # interface.py présent (donc atelier_disponible == True) mais cassé à l'import -> ATELIER_INDISPONIBLE
+    (pkg / "interface.py").write_text("raise RuntimeError('module atelier corrompu')\n", encoding="utf-8")
+
+    assert noyau.atelier_disponible(cfg) is True
+    with pytest.raises(ErreurTrone) as exc:
+        noyau.commandes(cfg)
+    assert exc.value.code == "ATELIER_INDISPONIBLE"
+
+    v = noyau.vue(cfg, maintenant=MAINTENANT_REF)
+    st = v["stations"]["atelier"]
+    assert st["etat"] == "erreur"
+    assert st["erreur"] >= 1
+    assert v["atelier_disponible"] is False
+    assert v["depots_atelier"] == []
+    assert any("ATELIER_INDISPONIBLE" in msg for msg in v["avertissements"])

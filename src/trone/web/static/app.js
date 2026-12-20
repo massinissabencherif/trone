@@ -447,8 +447,13 @@
         await apiRequete(geste.url, { method: "PATCH", body: geste.payload || {} });
         avis("Idée mise à jour.");
       } else if (geste.action === "valider_spec") {
-        await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
-        avis("Spec validée.");
+        const res = await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
+        const errLanc = res && res.commande && res.commande.erreur_lancement;
+        if (errLanc && errLanc.message) {
+          avis(`Spec validée, fabrication en attente : ${errLanc.message}`);
+        } else {
+          avis("Spec validée, fabrication lancée.");
+        }
       } else if (geste.action === "lancer_fabrication") {
         await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
         avis("Fabrication lancée.");

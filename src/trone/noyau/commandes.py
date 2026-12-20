@@ -26,21 +26,79 @@ MOTIF_MAX = 1000
 CLE_IDEMPOTENCE_MAX = 256
 
 
+def _chemin_confine(chemin: Path, racine: Path, *, est_dossier: bool = False) -> bool:
+    """Vérifie que `chemin` existe et reste sous `racine` après résolution des liens symboliques."""
+    try:
+        if est_dossier:
+            if not chemin.is_dir():
+                return False
+        else:
+            if not chemin.is_file():
+                return False
+        resolu = chemin.resolve()
+    except OSError:
+        return False
+    return resolu.is_relative_to(racine)
+
+
+def _module_est_confine(mod: Any, racine_src: Path) -> bool:
+    """Vérifie que `__file__` d'un module chargé existe et reste sous `racine_src`."""
+    fichier = getattr(mod, "__file__", None)
+    if not isinstance(fichier, str) or not fichier:
+        return False
+    try:
+        chemin_resolu = Path(fichier).resolve()
+    except OSError:
+        return False
+    return chemin_resolu.is_relative_to(racine_src)
+
+
+def _purger_modules_atelier() -> None:
+    """Supprime toutes les entrées `atelier` et `atelier.*` de `sys.modules`."""
+    for nom in [k for k in list(sys.modules) if k == "atelier" or k.startswith("atelier.")]:
+        sys.modules.pop(nom, None)
+
+
 def _trouver_racine_import(atelier_dir: Path) -> Path | None:
-    """Repère la racine Python contenant `atelier/interface.py`."""
+    """Repère la racine Python contenant un vrai paquet `atelier` confiné sous `atelier_dir`."""
+    try:
+        if not atelier_dir.is_dir():
+            return None
+        racine_config = atelier_dir.resolve()
+    except OSError:
+        return None
+
     for candidat in (atelier_dir, atelier_dir / "src"):
-        if (candidat / "atelier" / "interface.py").is_file():
-            return candidat.resolve()
+        if not _chemin_confine(candidat, racine_config, est_dossier=True):
+            continue
+        try:
+            racine_src = candidat.resolve()
+        except OSError:
+            continue
+        pkg_dir = candidat / "atelier"
+        if not _chemin_confine(pkg_dir, racine_src, est_dossier=True):
+            continue
+        if (
+            _chemin_confine(pkg_dir / "__init__.py", racine_src)
+            and _chemin_confine(pkg_dir / "interface.py", racine_src)
+        ):
+            return racine_src
     return None
 
 
 def atelier_disponible(cfg: Config) -> bool:
-    """Retourne True si le paquet `atelier.interface` est présent dans `cfg.atelier`."""
+    """Retourne True si le paquet `atelier.interface` confiné est présent dans `cfg.atelier`."""
     return _trouver_racine_import(cfg.atelier) is not None
 
 
 def _importer_atelier_module(cfg: Config, nom_module: str) -> ModuleType:
-    """Importe un module `atelier.*` depuis `cfg.atelier` sans collision `sys.modules`."""
+    """Importe un module `atelier.*` strictement confiné à la racine configurée `cfg.atelier`."""
+    if nom_module != "atelier" and not nom_module.startswith("atelier."):
+        raise ErreurTrone(
+            "ATELIER_INDISPONIBLE",
+            f"Nom de module Atelier non autorisé : {nom_module!r}.",
+        )
+
     racine_src = _trouver_racine_import(cfg.atelier)
     if racine_src is None:
         raise ErreurTrone(
@@ -48,39 +106,73 @@ def _importer_atelier_module(cfg: Config, nom_module: str) -> ModuleType:
             f"Le paquet Atelier est introuvable dans {cfg.atelier}.",
         )
 
+    if nom_module == "atelier.config" and not _chemin_confine(
+        racine_src / "atelier" / "config.py", racine_src
+    ):
+        raise ErreurTrone(
+            "ATELIER_INDISPONIBLE",
+            f"Le module atelier.config est introuvable ou hors de {racine_src}.",
+        )
+
     racine_str = str(racine_src)
     with _LOCK_IMPORT_ATELIER:
+        # Refuser tout module atelier / atelier.* déjà présent dans sys.modules depuis un autre chemin
         for nom in list(sys.modules):
             if nom == "atelier" or nom.startswith("atelier."):
-                mod = sys.modules.get(nom)
-                fichier = getattr(mod, "__file__", None)
-                if fichier is None:
-                    sys.modules.pop(nom, None)
-                    continue
-                try:
-                    chemin_resolu = Path(fichier).resolve()
-                except OSError:
-                    sys.modules.pop(nom, None)
-                    continue
-                if not chemin_resolu.is_relative_to(racine_src):
-                    sys.modules.pop(nom, None)
+                mod_existant = sys.modules.get(nom)
+                if not _module_est_confine(mod_existant, racine_src):
+                    raise ErreurTrone(
+                        "ATELIER_INDISPONIBLE",
+                        f"Module {nom!r} déjà chargé dans sys.modules hors de {racine_src}.",
+                    )
 
-        deja_present = racine_str in sys.path
-        if not deja_present:
-            sys.path.insert(0, racine_str)
+        # Placer toujours racine_str en position 0 de sys.path (en la retirant d'ailleurs)
+        positions_initiales = [i for i, p in enumerate(sys.path) if p == racine_str]
+        if positions_initiales:
+            sys.path[:] = [p for p in sys.path if p != racine_str]
+        sys.path.insert(0, racine_str)
+        importlib.invalidate_caches()
         try:
-            return importlib.import_module(nom_module)
+            mod = importlib.import_module(nom_module)
         except Exception as exc:
+            # Purge d'éventuelles entrées atelier.* partiellement chargées hors racine
+            for nom in list(sys.modules):
+                if (nom == "atelier" or nom.startswith("atelier.")) and not _module_est_confine(
+                    sys.modules.get(nom), racine_src
+                ):
+                    sys.modules.pop(nom, None)
             raise ErreurTrone(
                 "ATELIER_INDISPONIBLE",
                 f"Impossible de charger {nom_module} depuis {racine_src} : {exc}",
             ) from exc
         finally:
-            if not deja_present:
-                try:
-                    sys.path.remove(racine_str)
-                except ValueError:
-                    pass
+            try:
+                sys.path.remove(racine_str)
+            except ValueError:
+                pass
+            for pos in positions_initiales:
+                sys.path.insert(min(pos, len(sys.path)), racine_str)
+
+        # Contrôle post-import : atelier, atelier.interface, atelier.config et tout atelier.* doivent être sous racine_src
+        a_verifier = {
+            nom
+            for nom in list(sys.modules)
+            if nom == "atelier" or nom.startswith("atelier.")
+        }
+        for cle_critique in ("atelier", "atelier.interface", "atelier.config"):
+            if cle_critique in sys.modules:
+                a_verifier.add(cle_critique)
+
+        if not _module_est_confine(mod, racine_src) or any(
+            not _module_est_confine(sys.modules.get(nom), racine_src)
+            for nom in a_verifier
+        ):
+            _purger_modules_atelier()
+            raise ErreurTrone(
+                "ATELIER_INDISPONIBLE",
+                f"Le module {nom_module} chargé ne reste pas confiné sous {racine_src}.",
+            )
+        return mod
 
 
 def _cfg_atelier(cfg: Config) -> Path | None:
@@ -251,17 +343,19 @@ def depots_atelier(cfg: Config) -> list[str]:
     except Exception:
         pass
 
-    # 2. `atelier.config.charger_config(...)` si présent dans le paquet
-    try:
-        mod_cfg = _importer_atelier_module(cfg, "atelier.config")
-        charger_fn = getattr(mod_cfg, "charger_config", None)
-        if callable(charger_fn):
-            at_cfg = charger_fn(_cfg_atelier(cfg))
-            depots_obj = getattr(at_cfg, "depots", None)
-            if isinstance(depots_obj, dict) and depots_obj:
-                return sorted(str(k).strip() for k in depots_obj if isinstance(k, str) and k.strip())
-    except Exception:
-        pass
+    # 2. `atelier.config.charger_config(...)` uniquement si `atelier/config.py` existe sous la racine
+    racine_src = _trouver_racine_import(cfg.atelier)
+    if racine_src is not None and _chemin_confine(racine_src / "atelier" / "config.py", racine_src):
+        try:
+            mod_cfg = _importer_atelier_module(cfg, "atelier.config")
+            charger_fn = getattr(mod_cfg, "charger_config", None)
+            if callable(charger_fn):
+                at_cfg = charger_fn(_cfg_atelier(cfg))
+                depots_obj = getattr(at_cfg, "depots", None)
+                if isinstance(depots_obj, dict) and depots_obj:
+                    return sorted(str(k).strip() for k in depots_obj if isinstance(k, str) and k.strip())
+        except Exception:
+            pass
 
     # 3. Lecture directe de `depots.toml` (depuis `fichier_depots` de config.toml ou chemin par défaut)
     chemin_depots = cfg.atelier_depots_chemin
@@ -363,13 +457,35 @@ def valider_spec(
     *,
     revision: int | None = None,
     cle_idempotence: str | None = None,
+    lancer_travailleur: bool = True,
 ) -> dict[str, Any]:
-    """Valide la spécification proposée d'une commande."""
+    """Valide la spécification proposée puis lance la fabrication (un seul geste de Massi)."""
     cid = _valider_ident_strict(commande_id, "Identifiant de commande")
     rev = _valider_revision(revision)
     cle = _valider_cle_idempotence(cle_idempotence)
-    donnees = _appeler_interface(cfg, "valider_spec", cid, revision=rev, cle_idempotence=cle)
-    return dict(donnees) if isinstance(donnees, dict) else {"id": cid}
+    donnees_val = _appeler_interface(cfg, "valider_spec", cid, revision=rev, cle_idempotence=cle)
+    validee = dict(donnees_val) if isinstance(donnees_val, dict) else {"id": cid}
+
+    rev_suiv = validee.get("revision")
+    rev_fab = rev_suiv if isinstance(rev_suiv, int) and not isinstance(rev_suiv, bool) else None
+    cle_fab = f"{cid}:{rev_fab}:lancer_fabrication" if rev_fab is not None else None
+    try:
+        donnees_fab = _appeler_interface(
+            cfg,
+            "lancer_fabrication",
+            cid,
+            revision=rev_fab,
+            cle_idempotence=cle_fab,
+            lancer_travailleur=lancer_travailleur,
+        )
+    except ErreurTrone as exc:
+        validee["fabrication_lancee"] = False
+        validee["erreur_lancement"] = exc.to_dict()
+        return validee
+
+    resultat = dict(donnees_fab) if isinstance(donnees_fab, dict) else dict(validee)
+    resultat["fabrication_lancee"] = True
+    return resultat
 
 
 def corriger_spec(

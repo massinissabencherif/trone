@@ -116,9 +116,11 @@ def test_api_commandes_cycle_complet_formulaire_et_depuis_idee(env_trone: dict[s
         )
         assert r_idee.status_code == 201
 
-        # Toutes les actions POST
-        assert client.post("/api/commandes/cmd-spec/valider-spec", json={"revision": 1}, headers=hdrs_nav).status_code == 200
-        assert client.post("/api/commandes/cmd-spec/lancer-fabrication", json={"revision": 2}, headers=hdrs_nav).status_code == 200
+        # Toutes les actions POST (valider-spec enchaîne lancer-fabrication : rev 1 -> 2 -> 3)
+        r_val = client.post("/api/commandes/cmd-spec/valider-spec", json={"revision": 1}, headers=hdrs_nav)
+        assert r_val.status_code == 200
+        assert r_val.json()["commande"]["etat"] == "en_fabrication"
+        assert r_val.json()["commande"]["fabrication_lancee"] is True
         assert (
             client.post(
                 "/api/commandes/cmd-spec/corriger-spec",
@@ -135,7 +137,8 @@ def test_api_commandes_cycle_complet_formulaire_et_depuis_idee(env_trone: dict[s
             ).status_code
             == 200
         )
-        assert client.post("/api/commandes/cmd-livr/accepter", json={"revision": 4}, headers=hdrs_nav).status_code == 200
+        assert client.post("/api/commandes/cmd-livr/lancer-fabrication", json={"revision": 4}, headers=hdrs_nav).status_code == 200
+        assert client.post("/api/commandes/cmd-livr/accepter", json={"revision": 5}, headers=hdrs_nav).status_code == 200
         assert client.post("/api/commandes/cmd-err/reessayer", json={"revision": 2}, headers=hdrs_nav).status_code == 200
         assert client.post("/api/commandes/cmd-int/reprendre", json={"revision": 2}, headers=hdrs_nav).status_code == 200
         assert (
@@ -221,6 +224,13 @@ def test_chaque_action_commande_protegee_csrf_origin_bearer_et_ident_invalide(
                 headers={"Host": host, "Origin": origin_ok, "Sec-Fetch-Site": "cross-site", "X-Trone-CSRF": csrf},
             )
             assert r3.status_code == 403, f"{url} devrait refuser cross-site"
+
+            r3b = client.post(
+                url,
+                json=payload,
+                headers={"Host": host, "Origin": origin_ok, "X-Trone-CSRF": csrf},
+            )
+            assert r3b.status_code == 403, f"{url} devrait refuser sans Sec-Fetch-Site"
 
             # 4. Sans CSRF ou mauvais CSRF -> 403
             r4 = client.post(
@@ -424,3 +434,69 @@ def test_ui_accepter_geste_fort_touch_id_75s_formulaires_et_securite_html(
         assert not re.search(r"\.style\b", js)
         assert "style:" not in js
         assert "http://" not in css and "https://" not in css
+
+
+def test_web_valider_spec_enchaine_lancer_fabrication_sans_bloquer_et_echec_en_attente(
+    env_trone: dict[str, Any],
+) -> None:
+    """Point 2 (web) : POST valider-spec enchaîne lancer_fabrication hors boucle et gère l'échec -> en_attente visible."""
+    from trone.web.app import creer_app
+
+    cfg = env_trone["cfg"]
+    etat_fichier = installer_faux_atelier(
+        cfg.atelier,
+        commandes_initiales=[
+            _cmd("cmd-v1", "Livraison rapide", "spec_proposee", revision=1),
+            _cmd("cmd-v2", "Quota bloqué", "spec_proposee", revision=1),
+        ],
+        delai_fabrication_s=0.25,
+    )
+
+    app = creer_app(cfg)
+    with TestClient(app, base_url=cfg.url_base) as client:
+        host = f"{cfg.adresse}:{cfg.port}"
+        hdrs_b = _headers_bearer(cfg)
+        resultats: dict[str, Any] = {}
+
+        def _valider() -> None:
+            resp = client.post("/api/commandes/cmd-v1/valider-spec", json={"revision": 1}, headers=hdrs_b)
+            resultats["status"] = resp.status_code
+            resultats["json"] = resp.json()
+
+        th = threading.Thread(target=_valider)
+        th.start()
+        time.sleep(0.05)
+
+        t0 = time.perf_counter()
+        r_sante = client.get("/api/sante", headers={"Host": host})
+        duree_sante = time.perf_counter() - t0
+        th.join(timeout=5.0)
+
+        assert r_sante.status_code == 200
+        assert duree_sante < 0.20
+        assert resultats["status"] == 200
+        assert resultats["json"]["commande"]["etat"] == "en_fabrication"
+        assert resultats["json"]["commande"]["fabrication_lancee"] is True
+
+        # Simule un échec de lancer_fabrication sur cmd-v2 -> reste en_attente visible sur /api/vue
+        data = json.loads(etat_fichier.read_text(encoding="utf-8"))
+        data["delai_fabrication_s"] = 0.0
+        data["erreurs"]["lancer_fabrication"] = {
+            "code": "ERREUR_QUOTAS",
+            "message": "Quotas dépassés",
+        }
+        etat_fichier.write_text(json.dumps(data), encoding="utf-8")
+
+        r_val2 = client.post("/api/commandes/cmd-v2/valider-spec", json={"revision": 1}, headers=hdrs_b)
+        assert r_val2.status_code == 200
+        assert r_val2.json()["commande"]["etat"] == "en_attente"
+        assert r_val2.json()["commande"]["fabrication_lancee"] is False
+
+        r_vue = client.get("/api/vue", headers=hdrs_b)
+        assert r_vue.status_code == 200
+        vue_data = r_vue.json()
+        assert vue_data["stations"]["atelier"]["etat"] == "attend"
+        phrase = vue_data["arbitre"]["segments"][0]["texte"] + vue_data["arbitre"]["segments"][0]["suite"]
+        assert "Quota bloqué" in phrase
+        assert "relance la fabrication" in phrase
+        assert "Rien ne t'attend." not in phrase
