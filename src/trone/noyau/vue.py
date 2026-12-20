@@ -829,6 +829,25 @@ def _associer_dossier_session(
     return meilleur[1] if meilleur is not None else None
 
 
+_AGENTS_DELEGUES = ("codex", "antigravity")
+
+
+def _normaliser_titre(titre: str) -> str:
+    return " ".join(str(titre).casefold().split())
+
+
+def _sans_echecs_rattrapes(echouees: list[dict[str, Any]], reussies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Un échec est effacé si le même travail (même chantier, titre identique ou prolongé) a réussi ensuite."""
+    def rattrape(e: dict[str, Any]) -> bool:
+        titre = _normaliser_titre(e.get("titre") or "")
+        return bool(titre) and any(
+            r.get("chantier") == e.get("chantier") and r["dt"] > e["dt"]
+            and _normaliser_titre(r.get("titre") or "").startswith(titre)
+            for r in reussies
+        )
+    return [e for e in echouees if not rattrape(e)]
+
+
 def _charger_delegations(
     cfg: Config, maintenant: datetime
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -875,6 +894,8 @@ def _charger_delegations(
     for dt, _idx, ev in evenements:
         agent_nom = ev["agent"]
         agent_cf = ev["agent_cf"]
+        if agent_cf not in _AGENTS_DELEGUES:
+            continue  # ex. sessions interactives de Claude journalisées par les crochets de la Vigie
         session = ev["session"]
         projet = ev["projet"]
         detail = ev["detail"]
@@ -1029,9 +1050,22 @@ def _charger_delegations(
 
     en_cours.sort(key=lambda d: d["debut_dt"], reverse=True)
     figees.sort(key=lambda d: d["dernier_dt"])
+    echouees_24h = _sans_echecs_rattrapes(echouees_24h, terminees_reussies)
     echouees_24h.sort(key=lambda d: d["dt"], reverse=True)
     terminees_reussies.sort(key=lambda d: d["dt"])
     return en_cours, figees, terminees_reussies, echouees_24h
+
+
+def _attente_courte(quoi: str, limite: int = 40) -> str:
+    """« Finir les tests du Trône (v0.1…) : « Enregistrer… » — … » → « finir les tests du Trône »."""
+    texte = " ".join(str(quoi).split())
+    for sep in (" (", " : ", " — ", " « ", " - "):
+        if sep in texte:
+            texte = texte.split(sep, 1)[0]
+    texte = texte.strip(" .;:,")
+    if texte[:1].isupper() and not texte[1:2].isupper():
+        texte = texte[:1].lower() + texte[1:]
+    return _tronquer(texte, limite)
 
 
 def _charger_attentes_massi(cfg: Config, av: dict[str, Any]) -> list[dict[str, str]]:
@@ -2302,14 +2336,14 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
 
     if d.attentes_massi:
         if len(d.attentes_massi) == 1:
-            quoi_att = _tronquer(d.attentes_massi[0]["quoi"], 42)
+            court = _attente_courte(d.attentes_massi[0]["quoi"])
             _ajouter_seg(
                 "decision",
-                texte=f"« {quoi_att} »",
-                suite=" attend ta décision.",
+                texte=f"Une attente : {court}",
+                suite=".",
                 station="atelier",
                 lies=["atelier"],
-                resume_ensuite=f"« {_tronquer(quoi_att, 34)} » t'attend",
+                resume_ensuite=f"1 attente : {court}",
             )
         else:
             n_att = len(d.attentes_massi)
@@ -2562,22 +2596,15 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
 
 def _formater_cran_delegation(dl: dict[str, Any]) -> str:
     """Formate le libellé d'un cran de délégation du rail (<= 34 car., titres réels)."""
-    agent = dl["agent"]
     titre = dl["titre"]
     mode = str(dl.get("mode") or "").strip().casefold()
-    base = f"{agent} : {titre}"
     if dl.get("ok") is False:
-        suffixe = " (échec)"
+        suffixe = " : échec"
     elif mode == "relecture" or titre.casefold().startswith("relecture"):
-        suffixe = " rendue"
+        suffixe = " : relu"
     else:
-        suffixe = " livré"
-    if len(base) + len(suffixe) <= _RAIL_QUOI_MAX:
-        return base + suffixe
-    if dl.get("ok") is False:
-        budget = _RAIL_QUOI_MAX - len(suffixe)
-        return _tronquer(base, budget) + suffixe
-    return _tronquer(base, _RAIL_QUOI_MAX)
+        suffixe = " : livré"
+    return _tronquer(titre, _RAIL_QUOI_MAX - len(suffixe)) + suffixe
 
 
 def _construire_rail(d: _DonneesVue) -> list[dict[str, Any]]:

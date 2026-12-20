@@ -884,8 +884,7 @@ def test_regle3_decisions_massi_et_delegation_terminee_hors_phrase(env_trone: di
     v_avec_attente = noyau.vue(cfg, maintenant=MAINTENANT_REF)
     segs = v_avec_attente["arbitre"]["segments"]
     assert segs[0]["type"] == "decision"
-    assert "Valider le budget mensuel du Livre" in segs[0]["texte"]
-    assert "attend ta décision." in segs[0]["suite"]
+    assert segs[0]["texte"] == "Une attente : valider le budget mensuel du Livre"
     assert "Déjà fait" not in segs[0]["texte"]
 
 
@@ -1177,8 +1176,8 @@ def test_regle6_rail_titres_reels_cap_4_delegations_et_maintenant(env_trone: dic
     crans_deleg = [c for c in rl if c["station"] == "marteau" and c["classe"] != "maintenant"]
     assert len(crans_deleg) <= 4
     quois = [c["quoi"] for c in rl]
-    assert "Antigravity : trone v02 livré" in quois
-    assert "Codex : relecture rendue" in quois
+    assert "trone v02 : livré" in quois
+    assert any(q.endswith(": relu") for q in quois)
     assert "Promotion tests-python" in quois
     assert "Registre ancré" in quois
     assert "Ordre Banc : équivalents" in quois
@@ -1462,3 +1461,41 @@ def test_caches_mtime_registre_et_journal_invalidations(
     assert archives_mod.etat_archives(cfg)["nb_entrees"] == 1
     assert len(vue_mod._lire_fichier_journal_cache(journal_fichier)) == 2
 
+
+
+def test_retours_massi_sessions_claude_echecs_rattrapes_attentes_et_rail(env_trone: dict[str, Any]) -> None:
+    """Retours sur vraies données (2026-12-20) : sessions de Claude hors délégations, échec rattrapé effacé,
+    attente formulée court, rail sans préfixe d'agent."""
+    cfg = env_trone["cfg"]
+    depot = env_trone["depot_cible"]
+    t = MAINTENANT_REF
+    # Session interactive de Claude (crochets de la Vigie) : jamais une délégation
+    _ecrire_journal_vigie(cfg.labo, [
+        {"v": 1, "ts": (t - timedelta(minutes=10)).isoformat(), "agent": "claude", "session": "05e8-claude",
+         "projet": "hub", "type": "statut", "resume": "Session", "detail": None, "statut": "actif"},
+    ])
+    # Échec (quota) puis la même tâche réussie par un autre agent
+    _creer_dossier_delegation(depot / ".equipe", "2026-12-18-1640-antigravity-atelier-fabrication-corrections",
+        resultat={"ok": False, "raison": "l'agent s'est terminé avec le code 3", "agent": "antigravity",
+                  "mode": "developpement", "chantier": "atelier", "titre": "atelier fabrication corrections",
+                  "duree_s": 450})
+    _creer_dossier_delegation(depot / ".equipe", "2026-12-18-1650-codex-atelier-fabrication-corrections-codex",
+        resultat={"ok": True, "raison": None, "agent": "codex", "mode": "developpement", "chantier": "atelier",
+                  "titre": "atelier fabrication corrections codex", "duree_s": 600})
+    (cfg.hub / "attentes.md").write_text(
+        "# Ce qui t'attend\n\n- [ ] Finir les tests du Trône (v0.1 en place, enregistrement corrigé) : « Enregistrer · "
+        "Touch ID » — étapes faites — quand tu peux être devant l'écran (2 min)\n", encoding="utf-8")
+
+    vue = noyau.vue(cfg, maintenant=t)
+    textes = " ".join(s["texte"] + s["suite"] for s in vue["arbitre"]["segments"])
+    assert "échou" not in textes and "a échoué" not in textes
+    assert vue["stations"]["marteau"]["erreur"] == 0
+    assert vue["stations"]["marteau"]["travaille"] == 0
+    assert all("claude" not in json.dumps(i, ensure_ascii=False).casefold()
+               for i in vue["stations"]["marteau"]["items"])
+    assert ("Une attente : finir les tests du Trône" in textes
+            or "1 attente : finir les tests du Trône" in vue["arbitre"]["ensuite"])
+    assert "(v0.1" not in textes + vue["arbitre"]["ensuite"]
+    crans = [c["quoi"] for c in vue["rail"] if c.get("cle", "").startswith("rail:delegation:")]
+    assert crans and all(not c.startswith(("Codex", "Antigravity")) for c in crans)
+    assert any(c.endswith(": livré") for c in crans)
