@@ -53,10 +53,20 @@ def _module_est_confine(mod: Any, racine_src: Path) -> bool:
     return chemin_resolu.is_relative_to(racine_src)
 
 
+# Modules `atelier*` chargés par l'adaptateur lui-même : seule une entrée de `sys.modules` qui est
+# exactement l'un de ces objets peut être réutilisée (un `__file__` se forge, une identité non).
+_MODULES_CHARGES: dict[str, ModuleType] = {}
+
+
+def _est_atelier(nom: str) -> bool:
+    return nom == "atelier" or nom.startswith("atelier.")
+
+
 def _purger_modules_atelier() -> None:
-    """Supprime toutes les entrées `atelier` et `atelier.*` de `sys.modules`."""
-    for nom in [k for k in list(sys.modules) if k == "atelier" or k.startswith("atelier.")]:
+    """Supprime toutes les entrées `atelier` et `atelier.*` de `sys.modules` et du registre."""
+    for nom in [k for k in list(sys.modules) if _est_atelier(k)]:
         sys.modules.pop(nom, None)
+    _MODULES_CHARGES.clear()
 
 
 def _trouver_racine_import(atelier_dir: Path) -> Path | None:
@@ -118,21 +128,21 @@ def _importer_atelier_module(cfg: Config, nom_module: str) -> ModuleType:
     with _LOCK_IMPORT_ATELIER:
         # Refuser tout module atelier / atelier.* déjà présent dans sys.modules depuis un autre chemin
         for nom in list(sys.modules):
-            if nom == "atelier" or nom.startswith("atelier."):
+            if _est_atelier(nom):
                 mod_existant = sys.modules.get(nom)
-                if not _module_est_confine(mod_existant, racine_src):
+                if mod_existant is not _MODULES_CHARGES.get(nom) or not _module_est_confine(
+                    mod_existant, racine_src
+                ):
                     raise ErreurTrone(
                         "ATELIER_INDISPONIBLE",
-                        f"Module {nom!r} déjà chargé dans sys.modules hors de {racine_src}.",
+                        f"Module {nom!r} présent dans sys.modules sans avoir été chargé par le Trône.",
                     )
 
         # Placer toujours racine_str en position 0 de sys.path (en la retirant d'ailleurs)
-        positions_initiales = [i for i, p in enumerate(sys.path) if p == racine_str]
-        if positions_initiales:
-            sys.path[:] = [p for p in sys.path if p != racine_str]
-        sys.path.insert(0, racine_str)
-        importlib.invalidate_caches()
+        sauvegarde_path = list(sys.path)
         try:
+            sys.path[:] = [racine_str, *(p for p in sauvegarde_path if p != racine_str)]
+            importlib.invalidate_caches()
             mod = importlib.import_module(nom_module)
         except Exception as exc:
             # Purge d'éventuelles entrées atelier.* partiellement chargées hors racine
@@ -146,12 +156,7 @@ def _importer_atelier_module(cfg: Config, nom_module: str) -> ModuleType:
                 f"Impossible de charger {nom_module} depuis {racine_src} : {exc}",
             ) from exc
         finally:
-            try:
-                sys.path.remove(racine_str)
-            except ValueError:
-                pass
-            for pos in positions_initiales:
-                sys.path.insert(min(pos, len(sys.path)), racine_str)
+            sys.path[:] = sauvegarde_path
 
         # Contrôle post-import : atelier, atelier.interface, atelier.config et tout atelier.* doivent être sous racine_src
         a_verifier = {
@@ -172,6 +177,10 @@ def _importer_atelier_module(cfg: Config, nom_module: str) -> ModuleType:
                 "ATELIER_INDISPONIBLE",
                 f"Le module {nom_module} chargé ne reste pas confiné sous {racine_src}.",
             )
+        for nom in a_verifier:
+            module_charge = sys.modules.get(nom)
+            if module_charge is not None:
+                _MODULES_CHARGES[nom] = module_charge
         return mod
 
 

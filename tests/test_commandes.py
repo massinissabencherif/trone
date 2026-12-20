@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import sys
 import textwrap
@@ -972,3 +973,60 @@ def test_atelier_disponible_mais_commandes_indisponible_etat_erreur_et_formulair
     assert v["atelier_disponible"] is False
     assert v["depots_atelier"] == []
     assert any("ATELIER_INDISPONIBLE" in msg for msg in v["avertissements"])
+
+
+# ── Relecture Codex des corrections (TDD) ─────────────────────────────────────
+
+
+def test_confinement_module_injecte_avec_file_forge_sous_racine_refuse(
+    env_trone: dict[str, Any], tmp_path: Path
+) -> None:
+    """Un module injecté dans sys.modules avant tout import par le Trône est refusé, même si son
+    `__file__` prétend être sous la racine configurée."""
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(cfg.atelier, commandes_initiales=[_cmd("c1", "Ok", "spec_proposee")])
+    racine = cfg.atelier.resolve()
+    faux = ModuleType("atelier.interface")
+    faux.__file__ = str(racine / "atelier" / "interface.py")
+    faux.commandes = lambda *a, **k: {"version_api": 1, "ok": True, "donnees": [{"id": "etranger"}]}
+    sys.modules["atelier.interface"] = faux
+    with pytest.raises(ErreurTrone) as exc:
+        noyau.commandes(cfg)
+    assert exc.value.code == "ATELIER_INDISPONIBLE"
+
+
+def test_confinement_modules_charges_par_le_trone_reutilisables(env_trone: dict[str, Any]) -> None:
+    """Les modules chargés par l'adaptateur lui-même restent réutilisables (appels répétés)."""
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(cfg.atelier, commandes_initiales=[_cmd("c1", "Ok", "spec_proposee")])
+    assert len(noyau.commandes(cfg)) == 1
+    assert len(noyau.commandes(cfg)) == 1
+
+
+def test_confinement_sys_path_restaure_si_invalidate_caches_leve(
+    env_trone: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(cfg.atelier, commandes_initiales=[_cmd("c1", "Ok", "spec_proposee")])
+    avant = list(sys.path)
+
+    def _boum() -> None:
+        raise RuntimeError("boum")
+
+    monkeypatch.setattr(importlib, "invalidate_caches", _boum)
+    with pytest.raises(Exception):
+        noyau.commandes(cfg)
+    assert sys.path == avant
+
+
+def test_arbitre_suites_de_points_normalisees(env_trone: dict[str, Any]) -> None:
+    """Un titre ou une raison contenant déjà `..` ne produit jamais `..` dans la phrase."""
+    cfg = env_trone["cfg"]
+    installer_faux_atelier(
+        cfg.atelier,
+        commandes_initiales=[_cmd("cmd-x", "Commande..", "echec", motif_echec="tests.. en échec...")],
+    )
+    arb = noyau.arbitre(cfg, maintenant=MAINTENANT_REF)
+    phrase = arb["segments"][0]["texte"] + arb["segments"][0]["suite"]
+    assert ".." not in phrase, phrase
+    assert len(phrase) <= 80

@@ -1536,12 +1536,17 @@ def _experiences_en_echec_24h(
     return resultat
 
 
+def _sans_suites_de_points(texte: str) -> str:
+    """Remplace toute suite de deux points ou plus par « … » et retire les points finaux."""
+    return re.sub(r"\.{2,}", "…", texte).rstrip(". ")
+
+
 def _titre_commande(cmd: dict[str, Any]) -> str:
     """Retourne un titre propre sans chemin, avec repli après nettoyage sur l'id puis 'Commande'."""
-    titre = _nettoyer_sans_chemin(cmd.get("titre") or "")
+    titre = _sans_suites_de_points(_nettoyer_sans_chemin(cmd.get("titre") or ""))
     if titre:
         return titre
-    cid = _nettoyer_sans_chemin(cmd.get("id") or "")
+    cid = _sans_suites_de_points(_nettoyer_sans_chemin(cmd.get("id") or ""))
     if cid:
         return cid
     return "Commande"
@@ -1557,7 +1562,7 @@ def _raison_courte_commande(cmd: dict[str, Any]) -> str:
         if etape:
             return f"interrompue ({_tronquer(etape, 18).rstrip('.')})"
         return "processus interrompu"
-    motif = _nettoyer_sans_chemin(cmd.get("motif_echec") or "").rstrip(". ")
+    motif = _sans_suites_de_points(_nettoyer_sans_chemin(cmd.get("motif_echec") or ""))
     if motif:
         return _tronquer(motif, 28).rstrip(".")
     return "erreur d'exécution"
