@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import re
 import sys
 import threading
@@ -150,6 +151,72 @@ def _module_cible_confine(
     )
 
 
+def _charger_module_par_spec(
+    racine_src: Path,
+    paquet: str,
+    sous_segments: tuple[str, ...],
+) -> ModuleType:
+    """Charge `paquet` et ses sous-modules par spécification explicite sans jamais toucher `sys.path`."""
+    pkg_dir = racine_src / paquet
+    mod_pkg = sys.modules.get(paquet)
+    if mod_pkg is None:
+        spec_pkg = importlib.util.spec_from_file_location(
+            paquet,
+            str(pkg_dir / "__init__.py"),
+            submodule_search_locations=[str(pkg_dir)],
+        )
+        if spec_pkg is None or spec_pkg.loader is None:
+            raise ImportError(f"Impossible de créer la spécification du paquet {paquet!r}.")
+        mod_pkg = importlib.util.module_from_spec(spec_pkg)
+        sys.modules[paquet] = mod_pkg
+        spec_pkg.loader.exec_module(mod_pkg)
+
+    parent_mod = mod_pkg
+    courant_dir = pkg_dir
+    nom_courant = paquet
+
+    for seg in sous_segments:
+        nom_courant = f"{nom_courant}.{seg}"
+        existant = sys.modules.get(nom_courant)
+        if existant is not None:
+            setattr(parent_mod, seg, existant)
+            parent_mod = existant
+            courant_dir = courant_dir / seg
+            continue
+
+        sous_pkg_dir = courant_dir / seg
+        sous_pkg_init = sous_pkg_dir / "__init__.py"
+        fichier_mod = courant_dir / f"{seg}.py"
+
+        if chemin_confine(sous_pkg_dir, racine_src, est_dossier=True) and chemin_confine(
+            sous_pkg_init, racine_src
+        ):
+            spec = importlib.util.spec_from_file_location(
+                nom_courant,
+                str(sous_pkg_init),
+                submodule_search_locations=[str(sous_pkg_dir)],
+            )
+        elif chemin_confine(fichier_mod, racine_src):
+            spec = importlib.util.spec_from_file_location(
+                nom_courant,
+                str(fichier_mod),
+            )
+        else:
+            raise ImportError(f"Module {nom_courant!r} introuvable sous {racine_src}.")
+
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Impossible de créer la spécification de {nom_courant!r}.")
+
+        mod_enfant = importlib.util.module_from_spec(spec)
+        sys.modules[nom_courant] = mod_enfant
+        setattr(parent_mod, seg, mod_enfant)
+        spec.loader.exec_module(mod_enfant)
+        parent_mod = mod_enfant
+        courant_dir = sous_pkg_dir
+
+    return parent_mod
+
+
 def importer_module_confine(
     racine: Path,
     paquet: str,
@@ -158,7 +225,7 @@ def importer_module_confine(
     code_erreur: str | None = None,
     modules_requis: tuple[str, ...] = ("__init__.py", "interface.py"),
 ) -> ModuleType:
-    """Importe un module de `paquet` strictement confiné à `racine`."""
+    """Importe un module de `paquet` strictement confiné à `racine` sans modifier `sys.path`."""
     code = code_erreur or (
         f"{paquet.upper()}_INDISPONIBLE"
         if isinstance(paquet, str) and _RE_IDENT_PY.fullmatch(paquet)
@@ -179,7 +246,6 @@ def importer_module_confine(
             f"Le module {nom_complet} est introuvable ou hors de {racine_src}.",
         )
 
-    racine_str = str(racine_src)
     with _LOCK_IMPORT:
         registre = _REGISTRES_MODULES.setdefault(paquet, {})
 
@@ -201,11 +267,9 @@ def importer_module_confine(
             return mod_deja
 
         deja_presents = {nom for nom in sys.modules if _est_dans_paquet(nom, paquet)}
-        sauvegarde_path = list(sys.path)
         try:
-            sys.path[:] = [racine_str, *(p for p in sauvegarde_path if p != racine_str)]
             importlib.invalidate_caches()
-            mod = importlib.import_module(nom_complet)
+            mod = _charger_module_par_spec(racine_src, paquet, sous_segments)
         except Exception as exc:
             for nom in list(sys.modules):
                 if _est_dans_paquet(nom, paquet) and (
@@ -217,8 +281,6 @@ def importer_module_confine(
                 code,
                 f"Impossible de charger {nom_complet} depuis {racine_src} : {exc}",
             ) from exc
-        finally:
-            sys.path[:] = sauvegarde_path
 
         # Contrôle post-import : tout module `paquet` / `paquet.*` doit rester sous racine_src
         a_verifier = {nom for nom in list(sys.modules) if _est_dans_paquet(nom, paquet)}

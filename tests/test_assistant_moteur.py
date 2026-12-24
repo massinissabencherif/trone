@@ -349,6 +349,11 @@ def installer_faux_assistant(
     evenements_par_tour: dict[str, list[dict[str, Any]]] | None = None,
     erreurs_par_action: dict[str, dict[str, Any]] | None = None,
     delai_evenements_s: float = 0.0,
+    hub: Path | None = None,
+    archives_donnees: Path | None = None,
+    dossier_atelier_commandes: Path | None = None,
+    dossier_banc: Path | None = None,
+    chemins_code: list[Path] | None = None,
 ) -> Path:
     """Fabrique un faux paquet `assistant` isolé dans `racine_src` conforme aux références."""
     pkg = racine_src / "assistant"
@@ -361,6 +366,13 @@ def installer_faux_assistant(
         "appels": [],
         "config_appels": [],
         "delai_evenements_s": delai_evenements_s,
+        "hub": str(hub) if hub is not None else None,
+        "archives_donnees": str(archives_donnees) if archives_donnees is not None else None,
+        "dossier_atelier_commandes": (
+            str(dossier_atelier_commandes) if dossier_atelier_commandes is not None else None
+        ),
+        "dossier_banc": str(dossier_banc) if dossier_banc is not None else None,
+        "chemins_code": [str(c) for c in (chemins_code or [])],
     }
     etat_fichier.write_text(json.dumps(etat_initial, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -370,7 +382,8 @@ def installer_faux_assistant(
             f"""
             from __future__ import annotations
             import json
-            from dataclasses import dataclass
+            import tomllib
+            from dataclasses import dataclass, field
             from pathlib import Path
 
             _ETAT = Path({str(etat_fichier)!r})
@@ -378,6 +391,11 @@ def installer_faux_assistant(
             @dataclass
             class Config:
                 dossier: Path
+                hub: Path | None = None
+                archives_donnees: Path | None = None
+                dossier_atelier_commandes: Path | None = None
+                dossier_banc: Path | None = None
+                chemins_code: list[Path] = field(default_factory=list)
                 marqueur_charger_config: str = "CHARGE_PAR_ASSISTANT"
 
             def charger_config(dossier: Path | None = None, fichier: Path | None = None) -> Config:
@@ -387,7 +405,25 @@ def installer_faux_assistant(
                     "fichier": str(fichier) if fichier is not None else None,
                 }})
                 _ETAT.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-                return Config(dossier=Path(dossier) if dossier is not None else Path("/tmp/assistant-defaut"))
+                racine = Path(dossier) if dossier is not None else Path("/tmp/assistant-defaut")
+                chemin_toml = Path(fichier) if fichier is not None else racine / "config.toml"
+                brut_toml = {{}}
+                if chemin_toml.is_file():
+                    brut_toml = tomllib.loads(chemin_toml.read_text(encoding="utf-8"))
+                chemins = brut_toml.get("chemins", {{}}) if isinstance(brut_toml.get("chemins"), dict) else {{}}
+                def _val(cle):
+                    v = chemins.get(cle, brut_toml.get(cle, data.get(cle)))
+                    return Path(v).expanduser() if v else None
+                code_brut = chemins.get("chemins_code", brut_toml.get("chemins_code", data.get("chemins_code", [])))
+                code_liste = [Path(str(c)).expanduser() for c in code_brut] if isinstance(code_brut, list) else []
+                return Config(
+                    dossier=racine,
+                    hub=_val("hub"),
+                    archives_donnees=_val("archives_donnees"),
+                    dossier_atelier_commandes=_val("dossier_atelier_commandes"),
+                    dossier_banc=_val("dossier_banc"),
+                    chemins_code=code_liste,
+                )
             """
         ),
         encoding="utf-8",
@@ -1193,3 +1229,314 @@ def test_phrases_orchestrations_80_caracteres_et_claires(env_trone: dict[str, An
     assert "abandonner" in actions_plan
     actions_rap = [g["action"] for g in par_id["a-rap"]["gestes"]]
     assert actions_rap == ["lire_rapport", "classer"]
+
+
+# ── Tests TDD des corrections (relecture Codex + Chrome) ─────────────────────
+
+
+def test_import_ne_touche_pas_sys_path(env_trone: dict[str, Any]) -> None:
+    """L'import confiné charge par spécification explicite sans jamais modifier `sys.path`."""
+    from trone.noyau import confinement
+
+    cfg = env_trone["cfg"]
+    racine = cfg.assistant
+    pkg = racine / "assistant"
+    pkg.mkdir(parents=True, exist_ok=True)
+    trace_fichier = racine / "_trace_sys_path.json"
+    racine_resolue = str(racine.resolve())
+
+    (pkg / "__init__.py").write_text(
+        textwrap.dedent(
+            f"""
+            import json, sys
+            from pathlib import Path
+            Path({str(trace_fichier)!r}).write_text(
+                json.dumps({{"init_path": list(sys.path)}}), encoding="utf-8"
+            )
+            """
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "config.py").write_text(
+        "def charger_config(dossier=None, fichier=None): return object()\n",
+        encoding="utf-8",
+    )
+    (pkg / "interface.py").write_text(
+        textwrap.dedent(
+            f"""
+            import json, sys
+            from pathlib import Path
+            from assistant import config as _cfg
+            p = Path({str(trace_fichier)!r})
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["interface_path"] = list(sys.path)
+            p.write_text(json.dumps(d), encoding="utf-8")
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    avant = list(sys.path)
+    mod = confinement.importer_module_confine(
+        racine,
+        "assistant",
+        "assistant.interface",
+        modules_requis=("__init__.py", "interface.py", "config.py"),
+    )
+    apres = list(sys.path)
+
+    assert mod.__name__ == "assistant.interface"
+    assert avant == apres
+    traces = json.loads(trace_fichier.read_text(encoding="utf-8"))
+    assert racine_resolue not in traces["init_path"]
+    assert racine_resolue not in traces["interface_path"]
+    assert str(racine) not in traces["init_path"]
+    assert str(racine) not in traces["interface_path"]
+
+
+def test_cache_config_assistant_invalide_sur_modification_toml(env_trone: dict[str, Any]) -> None:
+    """La configuration de l'assistant est mise en cache et relue dès que mtime ou taille de config.toml change."""
+    from trone.noyau import assistant_moteur
+
+    cfg = env_trone["cfg"]
+    cfg.assistant_dossier.mkdir(parents=True, exist_ok=True)
+    hub_a = cfg.labo.parent / "hub-a"
+    hub_b = cfg.labo.parent / "hub-b"
+    hub_a.mkdir(exist_ok=True)
+    hub_b.mkdir(exist_ok=True)
+    toml = cfg.assistant_config_chemin
+    toml.write_text(f'[chemins]\nhub = "{hub_a}"\n', encoding="utf-8")
+
+    etat_as = installer_faux_assistant(cfg.assistant)
+    assistant_moteur.conversations(cfg)
+    assistant_moteur.conversations(cfg)
+    assistant_moteur.conversations(cfg)
+
+    data1 = json.loads(etat_as.read_text(encoding="utf-8"))
+    assert len(data1["config_appels"]) == 1
+
+    # Modification de taille + contenu de config.toml -> invalidation immédiate du cache
+    toml.write_text(f'[chemins]\nhub = "{hub_b}"\n# commentaire taille\n', encoding="utf-8")
+    assistant_moteur.conversations(cfg)
+    assistant_moteur.conversations(cfg)
+
+    data2 = json.loads(etat_as.read_text(encoding="utf-8"))
+    assert len(data2["config_appels"]) == 2
+
+
+def test_source_racines_de_l_assistant(env_trone: dict[str, Any], tmp_path: Path) -> None:
+    """Les racines des sources proviennent de `charger_config` de l'assistant (dont `archives_donnees`), pas de la config Trône."""
+    from trone.noyau import assistant_moteur
+
+    cfg = env_trone["cfg"]
+    # Dossiers distincts configurés dans l'assistant (archives_donnees != cfg.archives)
+    hub_as = tmp_path / "as-hub"
+    archives_donnees = tmp_path / "archives-donnees"
+    atelier_as = tmp_path / "as-atelier-commandes"
+    banc_as = tmp_path / "as-banc"
+    for d in (hub_as, archives_donnees, atelier_as, banc_as):
+        d.mkdir(parents=True, exist_ok=True)
+
+    (cfg.archives / "note.md").write_text("MAUVAIS_FICHIER_TRONE\n", encoding="utf-8")
+    (archives_donnees / "note.md").write_text("BON_FICHIER_ARCHIVES_DONNEES\n", encoding="utf-8")
+    (hub_as / "doc.md").write_text("HUB_ASSISTANT\n", encoding="utf-8")
+    (atelier_as / "cmd-1").mkdir(exist_ok=True)
+    (atelier_as / "cmd-1" / "meta.json").write_text('{"source":"atelier_as"}\n', encoding="utf-8")
+    (banc_as / "exp.toml").write_text('ok = true\n', encoding="utf-8")
+
+    installer_faux_assistant(
+        cfg.assistant,
+        hub=hub_as,
+        archives_donnees=archives_donnees,
+        dossier_atelier_commandes=atelier_as,
+        dossier_banc=banc_as,
+    )
+
+    r_arch = assistant_moteur.lire_source(cfg, "archives/note.md")
+    assert r_arch["contenu"] == "BON_FICHIER_ARCHIVES_DONNEES\n"
+    assert assistant_moteur.lire_source(cfg, "hub/doc.md")["contenu"] == "HUB_ASSISTANT\n"
+    assert "atelier_as" in assistant_moteur.lire_source(cfg, "atelier/cmd-1/meta.json")["contenu"]
+    assert "ok = true" in assistant_moteur.lire_source(cfg, "banc/exp.toml")["contenu"]
+
+
+def test_source_code_et_numero_de_ligne(env_trone: dict[str, Any], tmp_path: Path) -> None:
+    """`code/<depot>/...` résout les dossiers de `chemins_code` et accepte un suffixe `:12` ou `:12-20`."""
+    from trone.noyau import assistant_moteur
+
+    cfg = env_trone["cfg"]
+    depot_trone = tmp_path / "depots-code" / "trone"
+    (depot_trone / "src").mkdir(parents=True, exist_ok=True)
+    (depot_trone / "src" / "app.py").write_text(
+        "\n".join(f"ligne_{i} = {i}" for i in range(1, 26)) + "\n",
+        encoding="utf-8",
+    )
+
+    installer_faux_assistant(
+        cfg.assistant,
+        hub=cfg.hub,
+        archives_donnees=cfg.archives,
+        dossier_atelier_commandes=cfg.labo / "atelier" / "commandes",
+        dossier_banc=cfg.labo / "banc",
+        chemins_code=[depot_trone],
+    )
+
+    r_simple = assistant_moteur.lire_source(cfg, "code/trone/src/app.py:12")
+    assert r_simple["chemin"] == "code/trone/src/app.py"
+    assert r_simple["racine"] == "code"
+    assert r_simple["ligne_debut"] == 12
+    assert r_simple["ligne_fin"] == 12
+    assert "ligne_12 = 12" in r_simple["contenu"]
+
+    r_plage = assistant_moteur.lire_source(cfg, "code/trone/src/app.py:12-20")
+    assert r_plage["chemin"] == "code/trone/src/app.py"
+    assert r_plage["ligne_debut"] == 12
+    assert r_plage["ligne_fin"] == 20
+
+    # Dépôt hors chemins_code -> refusé
+    with pytest.raises(ErreurTrone) as exc_inconnu:
+        assistant_moteur.lire_source(cfg, "code/autre/src/app.py")
+    assert exc_inconnu.value.code == "SOURCE_REFUSEE"
+
+    # Plage invalide (:0 ou :20-12) -> refusée
+    for invalide in ("code/trone/src/app.py:0", "code/trone/src/app.py:20-12"):
+        with pytest.raises(ErreurTrone) as exc_bad:
+            assistant_moteur.lire_source(cfg, invalide)
+        assert exc_bad.value.code == "SOURCE_REFUSEE"
+
+
+def test_source_dossier_remplace_par_un_lien(
+    env_trone: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Descente par descripteurs (dir_fd + O_DIRECTORY|O_NOFOLLOW) : un dossier remplacé par un lien est refusé sans TOCTOU."""
+    import os as _os
+    from trone.noyau import assistant_moteur
+
+    cfg = env_trone["cfg"]
+    (cfg.hub / "a" / "b").mkdir(parents=True, exist_ok=True)
+    (cfg.hub / "a" / "b" / "note.md").write_text("ok\n", encoding="utf-8")
+
+    # 1. Vérifie que la descente utilise réellement `dir_fd` avec `O_DIRECTORY | O_NOFOLLOW`
+    appels_open: list[tuple[str, int, int | None]] = []
+    vrai_open = _os.open
+
+    def espion_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        appels_open.append((str(path), flags, kwargs.get("dir_fd")))
+        return vrai_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(_os, "open", espion_open)
+    res = assistant_moteur.lire_source(cfg, "hub/a/b/note.md")
+    assert res["contenu"] == "ok\n"
+
+    # Au moins 2 ouvertures de dossiers intermédiaires ('a', 'b') + 1 ouverture du fichier ('note.md') via dir_fd
+    appels_dir_fd = [a for a in appels_open if a[2] is not None]
+    assert [a[0] for a in appels_dir_fd] == ["a", "b", "note.md"]
+    drapeau_dir = _os.O_DIRECTORY | getattr(_os, "O_NOFOLLOW", 0)
+    assert (appels_dir_fd[0][1] & drapeau_dir) == drapeau_dir
+    assert (appels_dir_fd[1][1] & drapeau_dir) == drapeau_dir
+    assert (appels_dir_fd[2][1] & getattr(_os, "O_NOFOLLOW", 0)) == getattr(_os, "O_NOFOLLOW", 0)
+
+    # 2. Simule le remplacement concurrent d'un dossier intermédiaire par un lien juste avant son ouverture
+    hors = tmp_path / "hors_hub"
+    hors.mkdir(exist_ok=True)
+    (hors / "note.md").write_text("SECRET\n", encoding="utf-8")
+    bascule_faite = {"ok": False}
+
+    def open_avec_echange(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if str(path) == "b" and kwargs.get("dir_fd") is not None and not bascule_faite["ok"]:
+            bascule_faite["ok"] = True
+            cible_b = cfg.hub / "a" / "b"
+            (cible_b / "note.md").unlink()
+            cible_b.rmdir()
+            cible_b.symlink_to(hors)
+        return vrai_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(_os, "open", open_avec_echange)
+    with pytest.raises(ErreurTrone) as exc_lien:
+        assistant_moteur.lire_source(cfg, "hub/a/b/note.md")
+    assert exc_lien.value.code == "LIEN_SYMBOLIQUE_INTERDIT"
+
+
+def test_source_casse_differente_refusee(env_trone: dict[str, Any]) -> None:
+    """Les noms et extensions refusés sont comparés sans tenir compte de la casse."""
+    from trone.noyau import assistant_moteur
+
+    cfg = env_trone["cfg"]
+    (cfg.hub / "jeton").write_text("secret\n", encoding="utf-8")
+    (cfg.hub / "jeton.md").write_text("secret\n", encoding="utf-8")
+    (cfg.hub / "cle.pem").write_text("secret\n", encoding="utf-8")
+    (cfg.hub / "privee.key").write_text("secret\n", encoding="utf-8")
+    (cfg.hub / ".env").write_text("secret\n", encoding="utf-8")
+    (cfg.hub / "page.html").write_text("<html>\n", encoding="utf-8")
+    (cfg.hub / "JETON").mkdir(exist_ok=True) if not (cfg.hub / "JETON").exists() else None
+
+    for mauvais in (
+        "hub/JETON",
+        "hub/Jeton.MD",
+        "hub/JETON.txt",
+        "hub/Cle.PEM",
+        "hub/PRIVEE.KEY",
+        "hub/.ENV",
+        "hub/.Env.Local",
+        "hub/.GIT/config",
+        "hub/page.HTML",
+        "HUB/jeton.md",
+    ):
+        with pytest.raises(ErreurTrone) as exc:
+            assistant_moteur.lire_source(cfg, mauvais)
+        assert exc.value.code == "SOURCE_REFUSEE", f"{mauvais!r} aurait dû être refusé"
+
+
+def test_phrases_sans_double_ponctuation(env_trone: dict[str, Any]) -> None:
+    """Aucune double ponctuation (`….`, `..`) et les titres sont raccourcis avant la fin de phrase."""
+    cfg = env_trone["cfg"]
+
+    # Cas 1 : motif_echec long provoquant « L'architecte a échoué…. »
+    # Cas 2 : rapport prêt en débordement « Ensuite : » provoquant « prêt dans…. »
+    installer_faux_atelier_orchestrations(
+        cfg.atelier,
+        commandes_initiales=[
+            _cmd_orch(
+                "c-echec",
+                "Correction du moteur de l'assistant",
+                "echec",
+                nature="modification",
+                motif_echec="L'architecte a échoué lors de la génération de la spécification complète",
+            ),
+            _cmd_orch(
+                "e-plan",
+                "Comparer deux stratégies de cache sur la Forge entière",
+                "etude_plan_propose",
+                nature="etude",
+            ),
+            _cmd_orch(
+                "c-spec",
+                "Refonte complète de l'affichage des cartes de commandes",
+                "spec_proposee",
+                nature="modification",
+            ),
+            _cmd_orch(
+                "a-rap",
+                "Audit complet de sécurité des routes de l'assistant et de l'Atelier",
+                "rapport_pret",
+                nature="analyse",
+            ),
+        ],
+    )
+
+    arb = noyau.arbitre(cfg, maintenant=MAINTENANT_REF)
+    toutes_phrases = [seg["texte"] + seg["suite"] for seg in arb["segments"]] + [arb["ensuite"]]
+    for phrase in toutes_phrases:
+        assert "…." not in phrase, f"Double ponctuation trouvée : {phrase!r}"
+        assert ".." not in phrase, f"Double point trouvé : {phrase!r}"
+        assert ".…" not in phrase, f"Double ponctuation trouvée : {phrase!r}"
+
+    # Le motif tronqué ne doit pas se terminer par « …. »
+    phrase_echec = arb["segments"][0]["texte"] + arb["segments"][0]["suite"]
+    assert "L'architecte a échoué" in phrase_echec
+    assert "…." not in phrase_echec
+
+    # La mention « prêt dans l'Atelier » dans Ensuite n'est pas coupée au milieu du sens
+    assert "prêt dans l'Atelier" in arb["ensuite"], f"Fin de phrase coupée : {arb['ensuite']!r}"
+    assert "prêt dans…" not in arb["ensuite"]

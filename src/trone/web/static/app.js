@@ -6,12 +6,56 @@
  */
 
 // ── Fonctions pures partagées : sources de la carte, Markdown sûr, fusion du flux ──
-const RACINES_SOURCE_CARTE = new Set(["hub", "archives", "atelier", "banc"]);
+const RACINES_SOURCE_CARTE = new Set(["hub", "archives", "atelier", "banc", "code"]);
 const EXTENSIONS_SOURCE_CARTE = new Set([".md", ".txt", ".json", ".jsonl", ".toml", ".py"]);
 const DELAI_FLUX_MS = 300;
 const DELAI_FLUX_CACHE_MS = 2000;
 const DELAI_REPRISE_BASE_MS = 600;
 const DELAI_REPRISE_MAX_MS = 5000;
+
+const LIBELLE_ETAT_COMMANDE = {
+  spec_en_cours: "spec en cours",
+  plan_en_cours: "plan en cours",
+  spec_proposee: "spec à valider",
+  en_attente: "en attente",
+  en_fabrication: "en fabrication",
+  annulation_demandee: "annulation demandée",
+  verification: "en vérification",
+  livree: "livrée",
+  integration: "en intégration",
+  push_en_attente: "envoi en attente",
+  conflit: "conflit",
+  analyse_en_cours: "analyse en cours",
+  etude_plan_en_cours: "plan d'étude en cours",
+  etude_plan_propose: "plan d'étude à valider",
+  etude_fabrication: "variantes en fabrication",
+  etude_execution: "étude en exécution",
+  rapport_en_cours: "rapport en cours",
+  rapport_pret: "rapport prêt",
+  interrompue: "interrompue",
+  echec: "en échec",
+  acceptee: "acceptée",
+  abandonnee: "abandonnée",
+};
+
+const LIBELLE_ETAT_IDEE = {
+  nouvelle: "nouvelle",
+  retenue: "retenue",
+  classee: "classée",
+};
+
+function libelleEtatCommande(etat, { classee = false } = {}) {
+  const brut = String(etat || "").trim();
+  if (!brut) return "";
+  if (brut === "rapport_pret" && classee) return "rapport classé";
+  return LIBELLE_ETAT_COMMANDE[brut] || brut.replace(/_/g, " ");
+}
+
+function libelleEtatIdee(etat) {
+  const brut = String(etat || "").trim();
+  if (!brut) return "";
+  return LIBELLE_ETAT_IDEE[brut] || brut.replace(/_/g, " ");
+}
 
 function estCheminSourceCarte(brut) {
   if (typeof brut !== "string") return null;
@@ -23,8 +67,13 @@ function estCheminSourceCarte(brut) {
   const reste = m[2];
   const lignes = m[3] || "";
   if (!RACINES_SOURCE_CARTE.has(racine)) return null;
+  if (lignes) {
+    const bornes = lignes.split("-").map((x) => Number(x));
+    if (bornes[0] < 1 || (bornes.length === 2 && bornes[1] < bornes[0])) return null;
+  }
   if (reste.startsWith("/") || reste.endsWith("/") || reste.includes("//")) return null;
   const segments = reste.split("/");
+  if (racine === "code" && segments.length < 2) return null;
   for (const seg of segments) {
     if (!seg || seg === "." || seg === "..") return null;
     if (seg.startsWith(".")) return null;
@@ -39,6 +88,20 @@ function estCheminSourceCarte(brut) {
   const ext = dernier.slice(idxPoint).toLowerCase();
   if (!EXTENSIONS_SOURCE_CARTE.has(ext)) return null;
   return { chemin: `${racine}/${reste}`, lignes };
+}
+
+function remplirCodeAvecCoupures(codeEl, texte, doc) {
+  if (!texte.includes("/")) {
+    codeEl.textContent = texte;
+    return;
+  }
+  const morceaux = texte.split("/");
+  for (let idx = 0; idx < morceaux.length; idx += 1) {
+    const estDernier = idx === morceaux.length - 1;
+    const bout = estDernier ? morceaux[idx] : `${morceaux[idx]}/`;
+    if (bout) codeEl.appendChild(doc.createTextNode(bout));
+    if (!estDernier) codeEl.appendChild(doc.createElement("wbr"));
+  }
 }
 
 function rendreInlinesMarkdown(texte, { onSource = null, doc = document, dansGras = false } = {}) {
@@ -68,14 +131,19 @@ function rendreInlinesMarkdown(texte, { onSource = null, doc = document, dansGra
           btn.setAttribute("data-source-chemin", src.chemin);
           if (src.lignes) btn.setAttribute("data-source-lignes", src.lignes);
           const codeEl = doc.createElement("code");
-          codeEl.textContent = contenu;
+          remplirCodeAvecCoupures(codeEl, contenu, doc);
           btn.appendChild(codeEl);
           btn.addEventListener("click", () => onSource(src.chemin, src.lignes));
           frag.appendChild(btn);
         } else {
           const codeEl = doc.createElement("code");
-          codeEl.className = "md-code-ligne";
-          codeEl.textContent = contenu;
+          const estCheminCode = contenu.includes("/") && !/\s/.test(contenu);
+          codeEl.className = estCheminCode ? "md-code-ligne md-code-chemin" : "md-code-ligne";
+          if (estCheminCode) {
+            remplirCodeAvecCoupures(codeEl, contenu, doc);
+          } else {
+            codeEl.textContent = contenu;
+          }
           frag.appendChild(codeEl);
         }
         i = fin + 1;
@@ -374,6 +442,8 @@ if (typeof module !== "undefined" && module.exports) {
     creerEtatFlux,
     fusionnerEvenementsFlux,
     calculerDelaiReprise,
+    libelleEtatCommande,
+    libelleEtatIdee,
   };
 }
 
@@ -696,9 +766,10 @@ if (typeof module !== "undefined" && module.exports) {
 
   function formaterSpecCommande(cmd) {
     if (!cmd || typeof cmd !== "object") return "(spécification indisponible)";
+    const etatLisible = libelleEtatCommande(cmd.etat, { classee: Boolean(cmd.classee) }) || "—";
     const entete = [
       `Commande : ${cmd.titre || cmd.id || ""}`,
-      `Dépôt : ${cmd.depot || "—"} · Voie : ${cmd.voie || "normale"} · État : ${cmd.etat || "—"}`,
+      `Dépôt : ${cmd.depot || "—"} · Voie : ${cmd.voie || "normale"} · État : ${etatLisible}`,
     ];
     if (cmd.spec) {
       return `${entete.join("\n")}\n\n${cmd.spec}`;
@@ -711,9 +782,10 @@ if (typeof module !== "undefined" && module.exports) {
 
   function formaterLivraisonCommande(cmd) {
     if (!cmd || typeof cmd !== "object") return "(livraison indisponible)";
+    const etatLisible = libelleEtatCommande(cmd.etat, { classee: Boolean(cmd.classee) }) || "—";
     const lignes = [
       `Commande : ${cmd.titre || cmd.id || ""}`,
-      `Dépôt : ${cmd.depot || "—"} · Voie : ${cmd.voie || "normale"} · État : ${cmd.etat || "—"}`,
+      `Dépôt : ${cmd.depot || "—"} · Voie : ${cmd.voie || "normale"} · État : ${etatLisible}`,
     ];
     if (cmd.branche) {
       const sha = cmd.head_sha ? ` (${String(cmd.head_sha).slice(0, 12)})` : "";
@@ -1993,23 +2065,64 @@ if (typeof module !== "undefined" && module.exports) {
   }
 
   // ── Vues partagées : sources de la carte, plan d'étude et rapports ──────────
+  function construireBlocSourceLignes(contenu, ligneDebut, ligneFin) {
+    const texte = typeof contenu === "string" ? contenu : "";
+    if (!texte) return { noeud: h("pre", { class: "texte-brut" }, "(fichier vide)"), cible: null };
+    const lignes = texte.replace(/\r\n?/g, "\n").split("\n");
+    const bloc = h("div", { class: "source-code" });
+    let premiereCible = null;
+    for (let i = 0; i < lignes.length; i += 1) {
+      const num = i + 1;
+      const estCible =
+        typeof ligneDebut === "number" &&
+        typeof ligneFin === "number" &&
+        num >= ligneDebut &&
+        num <= ligneFin;
+      const ligneEl = h(
+        "div",
+        {
+          class: "source-ligne" + (estCible ? " source-ligne-cible" : ""),
+          "data-ligne": String(num),
+        },
+        h("span", { class: "source-num" }, String(num)),
+        h("span", { class: "source-texte" }, lignes[i] || " ")
+      );
+      if (estCible && !premiereCible) premiereCible = ligneEl;
+      bloc.append(ligneEl);
+    }
+    return { noeud: bloc, cible: premiereCible };
+  }
+
   async function ouvrirSource(chemin, lignes = "") {
     if (!chemin) return;
     const corps = h("div", { class: "vue-document", "hx-disable": true });
     corps.append(h("p", { class: "detail" }, "Chargement de la source…"));
     ouvrirPanneauPalette(`Source · ${chemin}${lignes ? ":" + lignes : ""}`, corps);
     try {
-      const res = await apiRequete(`/api/assistant/source?chemin=${encodeURIComponent(chemin)}`);
+      const cheminRequete = lignes ? `${chemin}:${lignes}` : chemin;
+      const res = await apiRequete(`/api/assistant/source?chemin=${encodeURIComponent(cheminRequete)}`);
+      let ligneDebut = typeof res.ligne_debut === "number" ? res.ligne_debut : null;
+      let ligneFin = typeof res.ligne_fin === "number" ? res.ligne_fin : ligneDebut;
+      if (ligneDebut === null && lignes) {
+        const bornes = String(lignes).split("-").map((x) => Number(x));
+        if (Number.isInteger(bornes[0]) && bornes[0] >= 1) {
+          ligneDebut = bornes[0];
+          ligneFin = bornes.length === 2 && Number.isInteger(bornes[1]) ? bornes[1] : bornes[0];
+        }
+      }
       const meta = [];
       if (res.racine) meta.push(res.racine);
       if (typeof res.taille === "number") {
         meta.push(res.taille >= 1024 ? `${(res.taille / 1024).toFixed(1)} Ko` : `${res.taille} o`);
       }
-      if (lignes) meta.push(`lignes ${lignes}`);
-      corps.replaceChildren(
-        h("p", { class: "vue-document-meta" }, meta.join(" · ")),
-        h("pre", { class: "texte-brut" }, res.contenu || "(fichier vide)")
-      );
+      if (ligneDebut !== null) {
+        meta.push(ligneFin && ligneFin !== ligneDebut ? `lignes ${ligneDebut}-${ligneFin}` : `ligne ${ligneDebut}`);
+      }
+      const { noeud, cible } = construireBlocSourceLignes(res.contenu || "", ligneDebut, ligneFin);
+      corps.replaceChildren(h("p", { class: "vue-document-meta" }, meta.join(" · ")), noeud);
+      if (cible && typeof cible.scrollIntoView === "function") {
+        cible.scrollIntoView({ block: "center" });
+      }
     } catch (err) {
       corps.replaceChildren(h("p", { class: "msg-erreur-inline", role: "alert" }, err.message));
     }
@@ -2026,10 +2139,16 @@ if (typeof module !== "undefined" && module.exports) {
   }
 
   async function ouvrirVuePlanEtude(commandeId, titreInitial = "") {
-    const conteneur = h("div", { class: "vue-document", "hx-disable": true });
+    const conteneur = h("div", { class: "vue-document vue-plan-etude", "hx-disable": true });
     const zoneStatut = h("p", { class: "vue-document-statut", role: "status", hidden: true });
     const zoneMeta = h("p", { class: "vue-document-meta" }, "Chargement du plan d'étude…");
     const zoneContenu = h("div", { class: "md-contenu" });
+    const zonePlan = h("div", { class: "vue-plan-corps", tabindex: "0" }, zoneContenu);
+    const zoneIndiceLecture = h(
+      "p",
+      { class: "vue-document-indice", hidden: true },
+      "Fais défiler le plan jusqu'à la fin pour activer la validation."
+    );
     const btnValider = h(
       "button",
       { type: "button", class: "geste geste-accent", disabled: true },
@@ -2039,11 +2158,12 @@ if (typeof module !== "undefined" && module.exports) {
     const barreActions = h("div", { class: "vue-document-actions" }, btnValider, btnCorriger);
     const zoneCorrection = h("div", { class: "vue-document-correction", hidden: true });
 
-    conteneur.append(zoneMeta, zoneStatut, zoneContenu, barreActions, zoneCorrection);
+    conteneur.append(zoneMeta, zoneStatut, zonePlan, zoneIndiceLecture, barreActions, zoneCorrection);
     ouvrirPanneauPalette(`Plan d'étude · ${titreInitial || commandeId}`, conteneur);
 
     let revisionAffichee = null;
     let commandeAffichee = null;
+    let planLuEnEntier = false;
 
     function afficherStatut(texte, estErreur = false) {
       zoneStatut.textContent = texte;
@@ -2051,11 +2171,32 @@ if (typeof module !== "undefined" && module.exports) {
       zoneStatut.hidden = !texte;
     }
 
+    function verifierLecturePlan() {
+      const toutVisible = zonePlan.scrollHeight <= zonePlan.clientHeight + 8;
+      const auBout = zonePlan.scrollTop + zonePlan.clientHeight >= zonePlan.scrollHeight - 8;
+      if (toutVisible || auBout) {
+        planLuEnEntier = true;
+      }
+      const peutValider = Boolean(
+        commandeAffichee &&
+          commandeAffichee.etat === "etude_plan_propose" &&
+          revisionAffichee !== null
+      );
+      btnValider.disabled = !(peutValider && planLuEnEntier);
+      btnCorriger.disabled = !peutValider;
+      zoneIndiceLecture.hidden = !(peutValider && !planLuEnEntier);
+    }
+
+    zonePlan.addEventListener("scroll", verifierLecturePlan);
+
     async function chargerPlan({ messageStatut = "" } = {}) {
       revisionAffichee = null;
       commandeAffichee = null;
+      planLuEnEntier = false;
+      zonePlan.scrollTop = 0;
       btnValider.disabled = true;
       btnCorriger.disabled = true;
+      zoneIndiceLecture.hidden = true;
       zoneCorrection.hidden = true;
       zoneCorrection.replaceChildren();
       if (messageStatut) afficherStatut(messageStatut, true);
@@ -2066,9 +2207,10 @@ if (typeof module !== "undefined" && module.exports) {
         commandeAffichee = cmd;
         const rev = typeof cmd.revision === "number" ? cmd.revision : null;
         const planMd = formaterPlanEtudeSecours(cmd);
+        const etatLisible = libelleEtatCommande(cmd.etat, { classee: Boolean(cmd.classee) });
         const info = [
           cmd.depot ? `Dépôt : ${cmd.depot}` : null,
-          cmd.etat ? `État : ${cmd.etat}` : null,
+          etatLisible ? `État : ${etatLisible}` : null,
           rev !== null ? `Révision ${rev}` : null,
         ]
           .filter(Boolean)
@@ -2077,8 +2219,10 @@ if (typeof module !== "undefined" && module.exports) {
         zoneContenu.replaceChildren(rendreMarkdown(planMd, { onSource: ouvrirSource }));
         revisionAffichee = rev;
         const peutValider = cmd.etat === "etude_plan_propose" && revisionAffichee !== null;
-        btnValider.disabled = !peutValider;
-        btnCorriger.disabled = !peutValider;
+        verifierLecturePlan();
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => verifierLecturePlan());
+        }
         if (!peutValider && !messageStatut) {
           afficherStatut("Ce plan d'étude n'est plus en attente de validation.", false);
         }
@@ -2195,7 +2339,12 @@ if (typeof module !== "undefined" && module.exports) {
     const btnClasser = h("button", { type: "button", class: "geste", hidden: true }, "Classer");
     const btnResumer = h(
       "button",
-      { type: "button", class: "geste geste-accent", hidden: true },
+      {
+        type: "button",
+        class: "geste geste-accent",
+        "data-action": "resumer-rapport",
+        hidden: true,
+      },
       "Résumer le rapport"
     );
     const barreActions = h("div", { class: "vue-document-actions" }, btnResumer, btnClasser);
@@ -2226,7 +2375,7 @@ if (typeof module !== "undefined" && module.exports) {
 
       if (assistantDisponible) {
         btnResumer.hidden = false;
-        btnResumer.disabled = Boolean(lecteurFluxActif);
+        btnResumer.disabled = tourAssistantOccupe();
       }
       if (!cmd.classee) {
         btnClasser.hidden = false;
@@ -2271,6 +2420,7 @@ if (typeof module !== "undefined" && module.exports) {
   const CLE_SESSION_ASSISTANT = "trone.assistant.session";
   const RE_IDENT_ASSISTANT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
+  const cadreEl = $(".cadre");
   const panneauAssistantEl = $("#panneau-assistant");
   const btnOuvrirAssistantCentre = $("#ouvrir-assistant-centre");
   const btnFermerAssistant = $("#assistant-fermer");
@@ -2297,7 +2447,53 @@ if (typeof module !== "undefined" && module.exports) {
   let assistantConversationId = null;
   let assistantConversationData = null;
   let lecteurFluxActif = null;
+  let envoiAssistantEnCours = false;
   let compteurLecteurFlux = 0;
+
+  function tourAssistantOccupe() {
+    return envoiAssistantEnCours || Boolean(lecteurFluxActif);
+  }
+
+  function estPanneauAssistantPleinEcran() {
+    return window.innerWidth <= 800;
+  }
+
+  function majModePanneauAssistant() {
+    if (!panneauAssistantEl) return;
+    const modal = assistantOuvert && estPanneauAssistantPleinEcran();
+    if (modal) {
+      panneauAssistantEl.setAttribute("role", "dialog");
+      panneauAssistantEl.setAttribute("aria-modal", "true");
+      if (cadreEl) {
+        cadreEl.inert = true;
+        cadreEl.setAttribute("inert", "");
+      }
+    } else {
+      panneauAssistantEl.setAttribute("role", "complementary");
+      panneauAssistantEl.removeAttribute("aria-modal");
+      if (cadreEl) {
+        cadreEl.inert = false;
+        cadreEl.removeAttribute("inert");
+      }
+    }
+  }
+
+  function estVisibleDansConteneur(el, racine) {
+    let cur = el;
+    while (cur && cur !== racine) {
+      if (cur.hidden) return false;
+      cur = cur.parentNode;
+    }
+    return true;
+  }
+
+  function elementsFocusablesPanneau() {
+    if (!panneauAssistantEl) return [];
+    const candidats = panneauAssistantEl.querySelectorAll(
+      'button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    return [...candidats].filter((el) => !el.disabled && estVisibleDansConteneur(el, panneauAssistantEl));
+  }
 
   function lireSessionAssistant() {
     try {
@@ -2313,18 +2509,14 @@ if (typeof module !== "undefined" && module.exports) {
         typeof obj.tour_id === "string" && RE_IDENT_ASSISTANT.test(obj.tour_id)
           ? obj.tour_id
           : null;
-      const curseur =
-        typeof obj.curseur === "number" && Number.isInteger(obj.curseur) && obj.curseur >= 0
-          ? obj.curseur
-          : 0;
       if (!cid) return null;
-      return { conversation_id: cid, tour_id: tid, curseur };
+      return { conversation_id: cid, tour_id: tid };
     } catch (_err) {
       return null;
     }
   }
 
-  function ecrireSessionAssistant({ conversation_id = null, tour_id = null, curseur = 0 } = {}) {
+  function ecrireSessionAssistant({ conversation_id = null, tour_id = null } = {}) {
     try {
       if (!conversation_id || !RE_IDENT_ASSISTANT.test(conversation_id)) {
         window.sessionStorage.removeItem(CLE_SESSION_ASSISTANT);
@@ -2333,12 +2525,24 @@ if (typeof module !== "undefined" && module.exports) {
       const payload = {
         conversation_id,
         tour_id: tour_id && RE_IDENT_ASSISTANT.test(tour_id) ? tour_id : null,
-        curseur: typeof curseur === "number" && curseur >= 0 ? Math.floor(curseur) : 0,
       };
       window.sessionStorage.setItem(CLE_SESSION_ASSISTANT, JSON.stringify(payload));
     } catch (_err) {
       // sessionStorage indisponible
     }
+  }
+
+  function majControlesEnvoiAssistant() {
+    const bloque = !assistantDisponible || tourAssistantOccupe();
+    if (btnEnvoyerAssistant) {
+      btnEnvoyerAssistant.disabled = bloque;
+    }
+    document.querySelectorAll(".assistant-exemple").forEach((btn) => {
+      btn.disabled = bloque;
+    });
+    document.querySelectorAll('button[data-action="resumer-rapport"]').forEach((btn) => {
+      btn.disabled = bloque;
+    });
   }
 
   function majDisponibiliteAssistant(disponible) {
@@ -2349,21 +2553,16 @@ if (typeof module !== "undefined" && module.exports) {
     if (zoneIndisponibleAssistant) {
       zoneIndisponibleAssistant.hidden = assistantDisponible;
     }
-    const tourEnCours = Boolean(lecteurFluxActif);
     if (saisieAssistantEl) {
       saisieAssistantEl.disabled = !assistantDisponible;
     }
-    if (btnEnvoyerAssistant) {
-      btnEnvoyerAssistant.disabled = !assistantDisponible || tourEnCours;
-    }
+    majControlesEnvoiAssistant();
   }
 
   function majBarreTourActif(actif, messageStatut = "L'assistant réfléchit…") {
     if (barreTourEl) barreTourEl.hidden = !actif;
     if (statutTourEl && messageStatut) statutTourEl.textContent = messageStatut;
-    if (btnEnvoyerAssistant) {
-      btnEnvoyerAssistant.disabled = !assistantDisponible || actif;
-    }
+    majControlesEnvoiAssistant();
   }
 
   function defilerBasAssistant() {
@@ -2402,10 +2601,35 @@ if (typeof module !== "undefined" && module.exports) {
     }
   }
 
-  function construireStatutPropositionExecutee(resultat, typeProp) {
-    const res = resultat && typeof resultat === "object" ? resultat : {};
-    const ident = res.commande_id || res.idee_id || res.id || "";
-    const etat = res.etat || "";
+  function trouverCommandeCourante(commandeId) {
+    if (!commandeId) return null;
+    const cmdsConv =
+      assistantConversationData && Array.isArray(assistantConversationData.commandes)
+        ? assistantConversationData.commandes
+        : [];
+    const depuisConv = cmdsConv.find((c) => c && c.id === commandeId);
+    if (depuisConv) return depuisConv;
+    const itemsAtelier =
+      vueCourante &&
+      vueCourante.stations &&
+      vueCourante.stations.atelier &&
+      Array.isArray(vueCourante.stations.atelier.items)
+        ? vueCourante.stations.atelier.items
+        : [];
+    const depuisVue = itemsAtelier.find(
+      (it) => it && it.meta && it.meta.type === "commande" && it.id === commandeId
+    );
+    if (depuisVue) {
+      return {
+        id: depuisVue.id,
+        etat: depuisVue.meta.etat,
+        classee: Boolean(depuisVue.meta.classee),
+      };
+    }
+    return null;
+  }
+
+  function texteStatutProposition(typeProp, ident, etatBrut, classee = false) {
     const morceaux = [];
     if (typeProp === "idee") {
       morceaux.push("Idée gardée");
@@ -2417,9 +2641,34 @@ if (typeof module !== "undefined" && module.exports) {
       morceaux.push("Commande créée");
     }
     if (ident) morceaux.push(ident);
-    if (etat) morceaux.push(etat);
+    const etatLisible =
+      typeProp === "idee"
+        ? libelleEtatIdee(etatBrut)
+        : libelleEtatCommande(etatBrut, { classee });
+    if (etatLisible) morceaux.push(etatLisible);
+    return morceaux.join(" · ");
+  }
 
-    const bloc = h("div", { class: "proposition-resultat" }, h("span", { class: "proposition-etat" }, morceaux.join(" · ")));
+  function construireStatutPropositionExecutee(resultat, typeProp) {
+    const res = resultat && typeof resultat === "object" ? resultat : {};
+    const ident = res.commande_id || res.idee_id || res.id || "";
+    const cmdActuelle = typeProp !== "idee" && ident ? trouverCommandeCourante(ident) : null;
+    const etatEffectif = cmdActuelle && cmdActuelle.etat ? cmdActuelle.etat : res.etat || "";
+    const classeeEffective = cmdActuelle ? Boolean(cmdActuelle.classee) : Boolean(res.classee);
+
+    const spanEtat = h(
+      "span",
+      { class: "proposition-etat" },
+      texteStatutProposition(typeProp, ident, etatEffectif, classeeEffective)
+    );
+    const attrsBloc = {
+      class: "proposition-resultat",
+      "data-proposition-type": typeProp || "",
+    };
+    if (typeProp !== "idee" && ident) {
+      attrsBloc["data-commande-id"] = ident;
+    }
+    const bloc = h("div", attrsBloc, spanEtat);
     if (typeProp !== "idee" && ident) {
       bloc.append(
         h(
@@ -2434,6 +2683,25 @@ if (typeof module !== "undefined" && module.exports) {
       );
     }
     return bloc;
+  }
+
+  function majStatutsPropositionsExecutees() {
+    if (!messagesAssistantEl) return;
+    messagesAssistantEl.querySelectorAll(".proposition-resultat[data-commande-id]").forEach((bloc) => {
+      const ident = bloc.dataset.commandeId;
+      const typeProp = bloc.dataset.propositionType || "commande";
+      const cmdActuelle = trouverCommandeCourante(ident);
+      if (!cmdActuelle || !cmdActuelle.etat) return;
+      const spanEtat = bloc.querySelector(".proposition-etat");
+      if (spanEtat) {
+        spanEtat.textContent = texteStatutProposition(
+          typeProp,
+          ident,
+          cmdActuelle.etat,
+          Boolean(cmdActuelle.classee)
+        );
+      }
+    });
   }
 
   function rendreCarteProposition(prop, { conversationId, tourId, index, actionExistante = null }) {
@@ -2558,7 +2826,7 @@ if (typeof module !== "undefined" && module.exports) {
       avis("L'assistant n'est pas disponible sur ce poste.");
       return;
     }
-    if (lecteurFluxActif) {
+    if (tourAssistantOccupe()) {
       avis("Un tour est déjà en cours dans cette conversation.");
       return;
     }
@@ -2580,14 +2848,7 @@ if (typeof module !== "undefined" && module.exports) {
       const etat = String(cmd.etat || "");
       const nature = cmd.nature === "etude" ? "Étude" : cmd.nature === "analyse" ? "Analyse" : "Commande";
       const classee = Boolean(cmd.classee);
-      const statutTxt =
-        etat === "rapport_pret"
-          ? classee
-            ? "Rapport classé"
-            : "Rapport prêt"
-          : etat === "etude_plan_propose"
-            ? "Plan d'étude à valider"
-            : etat;
+      const statutTxt = libelleEtatCommande(etat, { classee });
 
       const actions = [];
       if (etat === "rapport_pret") {
@@ -2609,7 +2870,8 @@ if (typeof module !== "undefined" && module.exports) {
               {
                 type: "button",
                 class: "geste geste-accent",
-                disabled: Boolean(lecteurFluxActif),
+                "data-action": "resumer-rapport",
+                disabled: tourAssistantOccupe(),
                 onclick: () => demarrerResumeRapport(cmd.id, cmd.titre || ""),
               },
               "Résumer le rapport"
@@ -2835,7 +3097,7 @@ if (typeof module !== "undefined" && module.exports) {
     majBarreTourActif(false);
   }
 
-  function demarrerLecteurFlux(conversationId, tourId, curseurInitial = 0, { question = "", domExistant = null } = {}) {
+  function demarrerLecteurFlux(conversationId, tourId, { question = "", domExistant = null } = {}) {
     if (
       lecteurFluxActif &&
       lecteurFluxActif.conversationId === conversationId &&
@@ -2859,7 +3121,7 @@ if (typeof module !== "undefined" && module.exports) {
       jeton,
       conversationId,
       tourId,
-      etatFlux: creerEtatFlux(curseurInitial),
+      etatFlux: creerEtatFlux(0),
       nbErreurs: 0,
       timer: null,
       controleur: null,
@@ -2868,7 +3130,7 @@ if (typeof module !== "undefined" && module.exports) {
       dom,
     };
     lecteurFluxActif = lecteur;
-    ecrireSessionAssistant({ conversation_id: conversationId, tour_id: tourId, curseur: curseurInitial });
+    ecrireSessionAssistant({ conversation_id: conversationId, tour_id: tourId });
     majBarreTourActif(true, "L'assistant réfléchit…");
 
     function planifierProchain(delaiMs) {
@@ -2897,14 +3159,10 @@ if (typeof module !== "undefined" && module.exports) {
           data.curseur,
           Boolean(data.fini)
         );
-        ecrireSessionAssistant({
-          conversation_id: conversationId,
-          tour_id: lecteur.etatFlux.fini ? null : tourId,
-          curseur: lecteur.etatFlux.fini ? 0 : lecteur.etatFlux.curseur,
-        });
         majDomTourEnCours(lecteur.dom, lecteur.etatFlux, { conversationId, tourId });
 
         if (lecteur.etatFlux.fini) {
+          ecrireSessionAssistant({ conversation_id: conversationId, tour_id: null });
           arreterLecteurFlux();
           await chargerConversationAssistant(conversationId, { silencieux: true });
           defilerBasAssistant();
@@ -2924,7 +3182,7 @@ if (typeof module !== "undefined" && module.exports) {
             { type: "erreur", contenu: err.message },
           ]);
           majDomTourEnCours(lecteur.dom, lecteur.etatFlux, { conversationId, tourId });
-          ecrireSessionAssistant({ conversation_id: conversationId, tour_id: null, curseur: 0 });
+          ecrireSessionAssistant({ conversation_id: conversationId, tour_id: null });
           arreterLecteurFlux();
           return;
         }
@@ -3000,7 +3258,7 @@ if (typeof module !== "undefined" && module.exports) {
     }
   }
 
-  async function chargerConversationAssistant(conversationId, { silencieux = false, curseurReprise = 0 } = {}) {
+  async function chargerConversationAssistant(conversationId, { silencieux = false } = {}) {
     if (!conversationId || !RE_IDENT_ASSISTANT.test(conversationId)) return;
     try {
       const res = await apiRequete(`/api/assistant/conversations/${encodeURIComponent(conversationId)}`);
@@ -3016,13 +3274,12 @@ if (typeof module !== "undefined" && module.exports) {
       ecrireSessionAssistant({
         conversation_id: conversationId,
         tour_id: tourActifId,
-        curseur: tourActifId ? curseurReprise : 0,
       });
 
       if (tourActifId) {
         const tours = Array.isArray(conv.tours) ? conv.tours : [];
         const tourActifObj = tours.find((t) => t.tour_id === tourActifId) || {};
-        demarrerLecteurFlux(conversationId, tourActifId, curseurReprise, {
+        demarrerLecteurFlux(conversationId, tourActifId, {
           question: tourActifObj.question || "",
         });
       }
@@ -3042,7 +3299,7 @@ if (typeof module !== "undefined" && module.exports) {
 
   async function envoyerMessageAssistant(messageExplicite = null) {
     if (!assistantDisponible) return;
-    if (lecteurFluxActif) return;
+    if (tourAssistantOccupe()) return;
     const texte =
       typeof messageExplicite === "string"
         ? messageExplicite.trim()
@@ -3051,6 +3308,8 @@ if (typeof module !== "undefined" && module.exports) {
           : "";
     if (!texte) return;
 
+    // Verrou partagé posé avant toute attente réseau (Entrée, bouton, exemples, Résumer le rapport)
+    envoiAssistantEnCours = true;
     const textePrecedent = saisieAssistantEl ? saisieAssistantEl.value : "";
     if (saisieAssistantEl && messageExplicite === null) {
       saisieAssistantEl.value = "";
@@ -3073,11 +3332,12 @@ if (typeof module !== "undefined" && module.exports) {
         body: payload,
       });
       assistantConversationId = res.conversation_id;
-      demarrerLecteurFlux(res.conversation_id, res.tour_id, 0, {
+      demarrerLecteurFlux(res.conversation_id, res.tour_id, {
         question: texte,
         domExistant: domOptimiste,
       });
     } catch (err) {
+      envoiAssistantEnCours = false;
       majBarreTourActif(false);
       if (err.code === "ASSISTANT_INDISPONIBLE" || err.status === 503) {
         majDisponibiliteAssistant(false);
@@ -3086,15 +3346,19 @@ if (typeof module !== "undefined" && module.exports) {
       domOptimiste.blocEnCours.replaceChildren(
         h("p", { class: "msg-erreur-inline", role: "alert" }, err.message)
       );
-      // Conserve la question si elle venait du champ de saisie
+      // Rend le texte saisi à Massi en cas d'échec
       if (saisieAssistantEl && messageExplicite === null && !saisieAssistantEl.value) {
         saisieAssistantEl.value = textePrecedent;
       }
+    } finally {
+      envoiAssistantEnCours = false;
+      majControlesEnvoiAssistant();
     }
   }
 
   function nouvelleConversationAssistant() {
     arreterLecteurFlux();
+    envoiAssistantEnCours = false;
     assistantConversationId = null;
     assistantConversationData = null;
     ecrireSessionAssistant({ conversation_id: null });
@@ -3106,6 +3370,7 @@ if (typeof module !== "undefined" && module.exports) {
     if (videAssistantEl) videAssistantEl.hidden = false;
     if (zoneHistoriqueAssistant) zoneHistoriqueAssistant.hidden = true;
     if (btnHistoriqueAssistant) btnHistoriqueAssistant.setAttribute("aria-expanded", "false");
+    majControlesEnvoiAssistant();
     if (saisieAssistantEl && !saisieAssistantEl.disabled) saisieAssistantEl.focus();
   }
 
@@ -3120,6 +3385,7 @@ if (typeof module !== "undefined" && module.exports) {
     panneauAssistantEl.hidden = false;
     document.body.classList.add("assistant-ouvert");
     if (btnOuvrirAssistantCentre) btnOuvrirAssistantCentre.setAttribute("aria-expanded", "true");
+    majModePanneauAssistant();
     placer();
     if (saisieAssistantEl && !saisieAssistantEl.disabled) {
       saisieAssistantEl.focus();
@@ -3131,7 +3397,6 @@ if (typeof module !== "undefined" && module.exports) {
       if (sauve && sauve.conversation_id) {
         chargerConversationAssistant(sauve.conversation_id, {
           silencieux: true,
-          curseurReprise: sauve.curseur,
         });
       }
     }
@@ -3144,6 +3409,7 @@ if (typeof module !== "undefined" && module.exports) {
     panneauAssistantEl.hidden = true;
     document.body.classList.remove("assistant-ouvert");
     if (btnOuvrirAssistantCentre) btnOuvrirAssistantCentre.setAttribute("aria-expanded", "false");
+    majModePanneauAssistant();
     placer();
     const cible = declencheurAssistant;
     declencheurAssistant = null;
@@ -3154,6 +3420,27 @@ if (typeof module !== "undefined" && module.exports) {
         btnOuvrirAssistantCentre.focus();
       }
     }
+  }
+
+  if (panneauAssistantEl) {
+    panneauAssistantEl.addEventListener("keydown", (e) => {
+      if (e.key !== "Tab" || !assistantOuvert || !estPanneauAssistantPleinEcran()) return;
+      if (paletteEl && paletteEl.open) return;
+      const focusables = elementsFocusablesPanneau();
+      if (!focusables.length) return;
+      const premier = focusables[0];
+      const dernier = focusables[focusables.length - 1];
+      const actif = document.activeElement;
+      if (e.shiftKey) {
+        if (actif === premier || !panneauAssistantEl.contains(actif)) {
+          e.preventDefault();
+          dernier.focus();
+        }
+      } else if (actif === dernier || !panneauAssistantEl.contains(actif)) {
+        e.preventDefault();
+        premier.focus();
+      }
+    });
   }
 
   if (btnOuvrirAssistantCentre) {
@@ -3212,6 +3499,7 @@ if (typeof module !== "undefined" && module.exports) {
   }
   document.querySelectorAll(".assistant-exemple").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (tourAssistantOccupe()) return;
       const exemple = btn.dataset.exemple || btn.textContent || "";
       if (saisieAssistantEl && !saisieAssistantEl.disabled) {
         saisieAssistantEl.value = exemple;
@@ -3220,12 +3508,11 @@ if (typeof module !== "undefined" && module.exports) {
     });
   });
 
-  // Reprise silencieuse de la session (identifiants seuls dans sessionStorage) après rechargement
+  // Reprise silencieuse de la session (identifiants seuls dans sessionStorage, flux relu depuis 0)
   const sessionInit = lireSessionAssistant();
   if (sessionInit && sessionInit.conversation_id && assistantDisponible) {
     chargerConversationAssistant(sessionInit.conversation_id, {
       silencieux: true,
-      curseurReprise: sessionInit.curseur,
     });
   }
 
@@ -3345,7 +3632,7 @@ if (typeof module !== "undefined" && module.exports) {
   function synchroniserCommandesLieesDepuisVue(d) {
     if (!assistantConversationId || !d || !d.stations || !d.stations.atelier) return;
     const items = Array.isArray(d.stations.atelier.items) ? d.stations.atelier.items : [];
-    const liees = items
+    const depuisVue = items
       .filter((it) => it && it.meta && it.meta.type === "commande" && it.meta.conversation_id === assistantConversationId)
       .map((it) => ({
         id: it.id,
@@ -3356,12 +3643,25 @@ if (typeof module !== "undefined" && module.exports) {
         classee: Boolean(it.meta.classee),
         revision: it.meta.revision,
       }));
-    const existantes = (assistantConversationData && assistantConversationData.commandes) || [];
-    if (signatureCommandesLiees(liees) === signatureCommandesLiees(existantes)) return;
-    if (assistantConversationData) {
-      assistantConversationData = { ...assistantConversationData, commandes: liees };
+    const existantes = (assistantConversationData && Array.isArray(assistantConversationData.commandes))
+      ? assistantConversationData.commandes
+      : [];
+    const parId = new Map();
+    for (const c of existantes) {
+      if (c && c.id) parId.set(c.id, { ...c });
     }
-    rendreCommandesLiees(liees);
+    for (const c of depuisVue) {
+      if (c && c.id) parId.set(c.id, { ...(parId.get(c.id) || {}), ...c });
+    }
+    const fusionnees = [...parId.values()];
+    const change = signatureCommandesLiees(fusionnees) !== signatureCommandesLiees(existantes);
+    if (change) {
+      if (assistantConversationData) {
+        assistantConversationData = { ...assistantConversationData, commandes: fusionnees };
+      }
+      rendreCommandesLiees(fusionnees);
+    }
+    majStatutsPropositionsExecutees();
   }
 
   // ── Rafraîchissement /api/vue toutes les 10 s (un seul en vol, génération vérifiée) ──
@@ -3421,6 +3721,7 @@ if (typeof module !== "undefined" && module.exports) {
 
   let attenteResize = null;
   window.addEventListener("resize", () => {
+    majModePanneauAssistant();
     clearTimeout(attenteResize);
     attenteResize = setTimeout(() => {
       if (estGesteFortEnCours() || requetesTouchIdEnCours > 0) return;

@@ -30,11 +30,19 @@ EXTENSIONS_SOURCE_AUTORISEES: frozenset[str] = frozenset(
 )
 
 _RE_IDENT_STRICT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_RE_SUFFIXE_LIGNES = re.compile(r"^(.*):([0-9]+)(?:-([0-9]+))?$")
 _MODULES_REQUIS_ASSISTANT: tuple[str, ...] = ("__init__.py", "interface.py", "config.py")
 _TYPES_PROPOSITION_AUTORISES: frozenset[str] = frozenset({"idee", "commande", "analyse", "etude"})
 
 _LOCK_VERROUS_PROPOSITIONS = threading.Lock()
 _VERROUS_PROPOSITIONS: dict[str, threading.Lock] = {}
+
+_LOCK_CACHE_CONFIG = threading.Lock()
+# (assistant_src, assistant_dossier, id(mod_cfg)) -> ((mtime_ns, size) | None, config_obj)
+_CACHE_CONFIG_ASSISTANT: dict[
+    tuple[str, str, int],
+    tuple[tuple[int, int] | None, Any],
+] = {}
 
 
 def _verrou_thread_proposition(cle: str) -> threading.Lock:
@@ -83,8 +91,16 @@ def _valider_entier_positif_ou_nul(valeur: Any, libelle: str) -> int:
     return valeur
 
 
+def _empreinte_config_toml(chemin: Path) -> tuple[int, int] | None:
+    try:
+        st = chemin.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
 def _charger_config_assistant(cfg: Config) -> Any:
-    """Charge la configuration via `assistant.config.charger_config` (jamais reconstruite ici)."""
+    """Charge la configuration via `assistant.config.charger_config`, mise en cache sur mtime/taille de `config.toml`."""
     mod_cfg = importer_module_confine(
         cfg.assistant,
         "assistant",
@@ -98,8 +114,16 @@ def _charger_config_assistant(cfg: Config) -> Any:
             "API_INCOMPATIBLE",
             "Fonction 'charger_config' absente de assistant.config.",
         )
+
+    cle = (str(cfg.assistant), str(cfg.assistant_dossier), id(mod_cfg))
+    empreinte = _empreinte_config_toml(cfg.assistant_config_chemin)
+    with _LOCK_CACHE_CONFIG:
+        en_cache = _CACHE_CONFIG_ASSISTANT.get(cle)
+        if en_cache is not None and en_cache[0] == empreinte:
+            return en_cache[1]
+
     try:
-        return charger_fn(dossier=cfg.assistant_dossier)
+        as_cfg = charger_fn(dossier=cfg.assistant_dossier)
     except ErreurTrone:
         raise
     except Exception as exc:
@@ -107,6 +131,12 @@ def _charger_config_assistant(cfg: Config) -> Any:
             "ASSISTANT_INDISPONIBLE",
             f"Impossible de charger la configuration de l'assistant : {exc}",
         ) from exc
+
+    with _LOCK_CACHE_CONFIG:
+        if len(_CACHE_CONFIG_ASSISTANT) >= 16 and cle not in _CACHE_CONFIG_ASSISTANT:
+            _CACHE_CONFIG_ASSISTANT.clear()
+        _CACHE_CONFIG_ASSISTANT[cle] = (empreinte, as_cfg)
+    return as_cfg
 
 
 def _depiler_reponse(reponse: Any, *, action: str) -> Any:
@@ -708,14 +738,47 @@ def executer_proposition(
 # ── Lecture sécurisée des sources de la carte de mémoire ─────────────────────
 
 
-def _racines_sources(cfg: Config) -> dict[str, Path]:
-    """Retourne les racines de la carte autorisées en lecture, issues de la configuration."""
-    return {
+def _racines_sources(cfg: Config) -> tuple[dict[str, Path], dict[str, Path]]:
+    """Retourne les racines autorisées depuis la configuration réelle de l'assistant (`charger_config`)."""
+    if assistant_disponible(cfg):
+        as_cfg = _charger_config_assistant(cfg)
+        hub_val = getattr(as_cfg, "hub", None)
+        archives_val = getattr(as_cfg, "archives_donnees", None)
+        atelier_val = getattr(as_cfg, "dossier_atelier_commandes", None)
+        banc_val = getattr(as_cfg, "dossier_banc", None)
+        principales = {
+            "hub": Path(hub_val).expanduser() if hub_val is not None else cfg.hub,
+            "archives": Path(archives_val).expanduser() if archives_val is not None else cfg.archives,
+            "atelier": (
+                Path(atelier_val).expanduser()
+                if atelier_val is not None
+                else cfg.labo / "atelier" / "commandes"
+            ),
+            "banc": Path(banc_val).expanduser() if banc_val is not None else cfg.labo / "banc",
+        }
+        racines_code: dict[str, Path] = {}
+        chemins_code = getattr(as_cfg, "chemins_code", None)
+        if isinstance(chemins_code, (list, tuple)):
+            for entree in chemins_code:
+                p = Path(entree).expanduser()
+                nom = p.name
+                if nom and not _segment_source_interdit(nom) and nom not in racines_code:
+                    racines_code[nom] = p
+        return principales, racines_code
+
+    # Repli hors installation du paquet assistant (tests unitaires isolés du Trône)
+    principales = {
         "hub": cfg.hub,
         "archives": cfg.archives,
         "atelier": cfg.labo / "atelier" / "commandes",
         "banc": cfg.labo / "banc",
     }
+    racines_code = {
+        nom: Path(chemin).expanduser()
+        for nom, chemin in cfg.depots_connus.items()
+        if nom and not _segment_source_interdit(nom)
+    }
+    return principales, racines_code
 
 
 def _segment_source_interdit(segment: str) -> bool:
@@ -725,7 +788,7 @@ def _segment_source_interdit(segment: str) -> bool:
         return True
     if segment.startswith("."):
         return True
-    bas = segment.lower()
+    bas = segment.casefold()
     if bas == "jeton" or bas.startswith("jeton."):
         return True
     if bas.endswith(".pem") or bas.endswith(".key"):
@@ -735,8 +798,48 @@ def _segment_source_interdit(segment: str) -> bool:
     return False
 
 
+def _extraire_suffixe_lignes(chemin: str) -> tuple[str, int | None, int | None]:
+    """Retire un éventuel suffixe `:12` ou `:12-20` et valide la plage de lignes."""
+    m = _RE_SUFFIXE_LIGNES.match(chemin)
+    if not m:
+        return chemin, None, None
+    base, debut_s, fin_s = m.group(1), m.group(2), m.group(3)
+    debut = int(debut_s)
+    fin = int(fin_s) if fin_s is not None else debut
+    if debut < 1 or fin < debut or fin > 10_000_000:
+        raise ErreurTrone("SOURCE_REFUSEE", "Plage de lignes invalide.")
+    return base, debut, fin
+
+
+def _ouvrir_dossier_sans_lien(
+    nom: str,
+    *,
+    dir_fd: int | None = None,
+    message_lien: str = "Les liens symboliques sont interdits dans le chemin d'une source.",
+) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if dir_fd is None:
+            return os.open(nom, flags)
+        return os.open(nom, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ErreurTrone("LIEN_SYMBOLIQUE_INTERDIT", message_lien) from exc
+        if exc.errno == errno.ENOTDIR:
+            try:
+                st_seg = os.lstat(nom, dir_fd=dir_fd) if dir_fd is not None else os.lstat(nom)
+            except OSError:
+                st_seg = None
+            if st_seg is not None and stat.S_ISLNK(st_seg.st_mode):
+                raise ErreurTrone("LIEN_SYMBOLIQUE_INTERDIT", message_lien) from exc
+            raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
+        if exc.errno == errno.ENOENT:
+            raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
+        raise ErreurTrone("SOURCE_INTROUVABLE", "Source inaccessible.") from exc
+
+
 def lire_source(cfg: Config, chemin: str) -> dict[str, Any]:
-    """Lit un fichier texte de la carte (`hub/…`, `archives/…`, `atelier/…`, `banc/…`) en toute sécurité."""
+    """Lit un fichier texte de la carte (`hub/…`, `archives/…`, `atelier/…`, `banc/…`, `code/<dépôt>/…`) via `dir_fd`."""
     if not isinstance(chemin, str) or not chemin:
         raise ErreurTrone("PARAMETRE_INVALIDE", "Le paramètre 'chemin' est obligatoire.")
     if len(chemin) > CHEMIN_SOURCE_MAX or chemin != chemin.strip():
@@ -745,88 +848,81 @@ def lire_source(cfg: Config, chemin: str) -> dict[str, Any]:
         raise ErreurTrone("SOURCE_REFUSEE", "Chemin de source invalide.")
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in chemin):
         raise ErreurTrone("SOURCE_REFUSEE", "Chemin de source invalide.")
-    if chemin.startswith("/") or chemin.endswith("/") or chemin.startswith("~"):
+
+    chemin_propre, ligne_debut, ligne_fin = _extraire_suffixe_lignes(chemin)
+    if not chemin_propre or ":" in chemin_propre:
+        raise ErreurTrone("SOURCE_REFUSEE", "Chemin de source invalide.")
+    if chemin_propre.startswith("/") or chemin_propre.endswith("/") or chemin_propre.startswith("~"):
         raise ErreurTrone("SOURCE_REFUSEE", "Le chemin de source doit être relatif à la carte.")
 
-    parties = chemin.split("/")
+    parties = chemin_propre.split("/")
     if len(parties) < 2:
         raise ErreurTrone("SOURCE_REFUSEE", "Chemin de source incomplet.")
 
     racine_nom = parties[0]
-    segments = parties[1:]
-    racines = _racines_sources(cfg)
-    racine = racines.get(racine_nom)
-    if racine is None:
-        raise ErreurTrone(
-            "SOURCE_REFUSEE",
-            f"Racine de source non autorisée : {racine_nom!r}.",
-        )
+    principales, racines_code = _racines_sources(cfg)
+    if racine_nom == "code":
+        if len(parties) < 3:
+            raise ErreurTrone("SOURCE_REFUSEE", "Chemin de source code incomplet.")
+        depot_nom = parties[1]
+        if _segment_source_interdit(depot_nom):
+            raise ErreurTrone("SOURCE_REFUSEE", "Accès refusé à ce chemin.")
+        racine = racines_code.get(depot_nom)
+        if racine is None:
+            raise ErreurTrone(
+                "SOURCE_REFUSEE",
+                f"Dépôt de code non autorisé : {depot_nom!r}.",
+            )
+        segments = parties[2:]
+    else:
+        racine = principales.get(racine_nom)
+        if racine is None:
+            raise ErreurTrone(
+                "SOURCE_REFUSEE",
+                f"Racine de source non autorisée : {racine_nom!r}.",
+            )
+        segments = parties[1:]
 
     for seg in segments:
         if _segment_source_interdit(seg):
             raise ErreurTrone("SOURCE_REFUSEE", "Accès refusé à ce chemin.")
 
-    ext = Path(segments[-1]).suffix.lower()
+    ext = Path(segments[-1]).suffix.casefold()
     if ext not in EXTENSIONS_SOURCE_AUTORISEES:
         raise ErreurTrone(
             "SOURCE_REFUSEE",
             f"Extension non autorisée : {ext or '(aucune)'}.",
         )
 
-    if racine.is_symlink():
-        raise ErreurTrone(
-            "LIEN_SYMBOLIQUE_INTERDIT",
-            "La racine de source ne peut pas être un lien symbolique.",
+    courant_fd = _ouvrir_dossier_sans_lien(
+        str(racine),
+        message_lien="La racine de source ne peut pas être un lien symbolique.",
+    )
+    fd: int | None = None
+    try:
+        for seg in segments[:-1]:
+            suivant_fd = _ouvrir_dossier_sans_lien(seg, dir_fd=courant_fd)
+            os.close(courant_fd)
+            courant_fd = suivant_fd
+
+        drapeaux_fic = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
         )
-    if not racine.exists() or not racine.is_dir():
-        raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.")
-
-    try:
-        racine_resolue = racine.resolve(strict=True)
-    except OSError as exc:
-        raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
-
-    courant = racine_resolue
-    for idx, seg in enumerate(segments):
-        courant = courant / seg
         try:
-            st = os.lstat(courant)
-        except FileNotFoundError as exc:
-            raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
+            fd = os.open(segments[-1], drapeaux_fic, dir_fd=courant_fd)
         except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ErreurTrone(
+                    "LIEN_SYMBOLIQUE_INTERDIT",
+                    "Les liens symboliques sont interdits dans le chemin d'une source.",
+                ) from exc
+            if exc.errno == errno.ENOENT:
+                raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
             raise ErreurTrone("SOURCE_INTROUVABLE", "Source inaccessible.") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise ErreurTrone(
-                "LIEN_SYMBOLIQUE_INTERDIT",
-                "Les liens symboliques sont interdits dans le chemin d'une source.",
-            )
-        if idx < len(segments) - 1:
-            if not stat.S_ISDIR(st.st_mode):
-                raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.")
-        else:
-            if not stat.S_ISREG(st.st_mode):
-                raise ErreurTrone("SOURCE_REFUSEE", "La source demandée n'est pas un fichier ordinaire.")
-
-    try:
-        cible_resolue = courant.resolve(strict=True)
-    except OSError as exc:
-        raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
-
-    if not cible_resolue.is_relative_to(racine_resolue):
-        raise ErreurTrone("SOURCE_REFUSEE", "Chemin hors de la racine autorisée.")
-
-    drapeaux = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(courant), drapeaux)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ErreurTrone(
-                "LIEN_SYMBOLIQUE_INTERDIT",
-                "Les liens symboliques sont interdits dans le chemin d'une source.",
-            ) from exc
-        if exc.errno == errno.ENOENT:
-            raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
-        raise ErreurTrone("SOURCE_INTROUVABLE", "Source inaccessible.") from exc
+    finally:
+        os.close(courant_fd)
 
     try:
         fst = os.fstat(fd)
@@ -860,10 +956,17 @@ def lire_source(cfg: Config, chemin: str) -> dict[str, Any]:
         raise ErreurTrone("SOURCE_REFUSEE", "Fichier binaire non autorisé.")
 
     contenu = brut.decode("utf-8", errors="replace")
-    return {
-        "chemin": chemin,
+    resultat: dict[str, Any] = {
+        "chemin": chemin_propre,
         "racine": racine_nom,
         "extension": ext,
         "taille": len(brut),
         "contenu": contenu,
     }
+    if ligne_debut is not None and ligne_fin is not None:
+        resultat["ligne_debut"] = ligne_debut
+        resultat["ligne_fin"] = ligne_fin
+        resultat["lignes"] = (
+            f"{ligne_debut}-{ligne_fin}" if ligne_fin != ligne_debut else str(ligne_debut)
+        )
+    return resultat

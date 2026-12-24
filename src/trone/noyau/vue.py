@@ -462,44 +462,75 @@ def _tronquer(texte: str, limite: int) -> str:
     return coupe + "…"
 
 
+def _avec_point(texte: str) -> str:
+    """Ajoute un point final seulement si le texte ne se termine pas déjà par une ponctuation terminale."""
+    propre = texte.rstrip()
+    if not propre:
+        return ""
+    if propre[-1] in ".…!?":
+        return propre
+    return propre + "."
+
+
+def _tronquer_titre_en_priorite(texte: str, limite: int) -> str:
+    """Borne `texte` à `limite` en raccourcissant d'abord le titre entre « … » plutôt que la fin de la phrase."""
+    propre = " ".join(texte.split()).strip()
+    if len(propre) <= limite:
+        return propre
+    if "«" in propre and "»" in propre:
+        avant, _, reste = propre.partition("«")
+        corps, sep_f, apres = reste.partition("»")
+        if sep_f:
+            corps = corps.strip()
+            budget_corps = limite - len(avant) - len(apres) - 4  # « + espaces + »
+            if budget_corps >= 4:
+                return f"{avant}« {_tronquer(corps, budget_corps)} »{apres}"
+    return _tronquer(propre, limite)
+
+
 def _segment_borne(texte: str, suite: str, *, limite: int = _SEGMENT_MAX) -> tuple[str, str]:
-    """Garantit len(texte) + len(suite) <= limite sans couper les balises de ponctuation."""
+    """Garantit len(texte) + len(suite) <= limite sans couper la fin de phrase ni créer de double ponctuation."""
     t = " ".join(texte.split()).strip()
     s_prefix = " " if suite.startswith(" ") else ""
     s_core = " ".join(suite.split()).strip()
     s = (s_prefix + s_core) if s_core else ""
+    # Évite toute double ponctuation « …. » ou « .. » dans la suite dès l'entrée
+    if s.endswith("…."):
+        s = s[:-1]
     if len(t) + len(s) <= limite:
         return t, s
 
-    # Réduit d'abord le texte si la suite laisse assez de place
+    # 1. Raccourcit en priorité le titre entre guillemets « … » pour préserver la fin de phrase
     dispo_t = limite - len(s)
-    if dispo_t >= 18:
-        if "«" in t and "»" in t:
-            avant, _, reste = t.partition("«")
-            corps, sep_f, apres = reste.partition("»")
-            if sep_f:
-                corps = corps.strip()
-                budget_corps = dispo_t - len(avant) - len(apres) - 4  # « + espaces + »
-                if budget_corps >= 6:
-                    t = f"{avant}« {_tronquer(corps, budget_corps)} »{apres}"
-                else:
-                    t = _tronquer(t, dispo_t)
-            else:
-                t = _tronquer(t, dispo_t)
-        else:
-            t = _tronquer(t, dispo_t)
+    if "«" in t and "»" in t:
+        avant, _, reste = t.partition("«")
+        corps, sep_f, apres = reste.partition("»")
+        if sep_f:
+            corps = corps.strip()
+            budget_corps = dispo_t - len(avant) - len(apres) - 4  # « + espaces + »
+            if budget_corps >= 4:
+                t = f"{avant}« {_tronquer(corps, budget_corps)} »{apres}"
+                if len(t) + len(s) <= limite:
+                    return t, s
+
+    # 2. Sinon réduit le texte si la suite laisse assez de place
+    if dispo_t >= 14:
+        t = _tronquer(t, dispo_t)
+        if t.endswith("…") and s == ".":
+            s = ""
         if len(t) + len(s) <= limite:
             return t, s
 
-    # Sinon réduit la suite pour garantir la borne dure
+    # 3. Dernier recours : réduit la suite sans jamais produire « …. »
     dispo_s = max(0, limite - len(t))
     if dispo_s == 0:
         return _tronquer(t, limite), ""
-    point_final = "." if s.endswith(".") else ""
-    if point_final and dispo_s >= 3:
-        s = _tronquer(s[:-1], dispo_s - 1) + point_final
-    else:
-        s = _tronquer(s, dispo_s)
+    s_sans_point = s_core.rstrip(".")
+    budget_core = max(1, dispo_s - len(s_prefix))
+    s_reduit = _tronquer(s_sans_point, budget_core)
+    s = s_prefix + s_reduit
+    if len(t) + len(s) > limite:
+        s = _tronquer(s.strip(), dispo_s)
     return t, s
 
 
@@ -2638,7 +2669,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
         chaine = list(dict.fromkeys(lies if lies else [station]))
         if station not in chaine:
             chaine.append(station)
-        ensuite_propre = _tronquer(resume_ensuite or t_borne, 58)
+        ensuite_propre = _tronquer_titre_en_priorite(resume_ensuite or t_borne, 58)
         candidats.append(
             (
                 _PRIORITE_ARBITRE[type_seg],
@@ -2688,7 +2719,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             _ajouter_seg(
                 "blocage",
                 texte=texte_b,
-                suite=f" : {raison_b}.",
+                suite=_avec_point(f" : {raison_b}"),
                 station="atelier",
                 lies=["atelier"],
                 resume_ensuite=f"« {titre_b} » bloquée : {raison_b}",
@@ -3394,7 +3425,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
     for item_e in debordement_ensuite:
         if len(morceaux_ensuite) >= _ENSUITE_MAX:
             break
-        propre_e = _tronquer(item_e, 58)
+        propre_e = _tronquer_titre_en_priorite(item_e, 58)
         if propre_e and propre_e not in morceaux_ensuite:
             morceaux_ensuite.append(propre_e)
 
@@ -3412,7 +3443,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
 
     morceaux_ensuite = morceaux_ensuite[:_ENSUITE_MAX]
     if morceaux_ensuite:
-        ensuite = "Ensuite : " + ", ".join(morceaux_ensuite) + "."
+        ensuite = "Ensuite : " + _avec_point(", ".join(morceaux_ensuite))
     else:
         ensuite = "Ensuite : ⌘K pour lancer un ordre ou noter une idée."
 

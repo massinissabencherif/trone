@@ -573,7 +573,7 @@ def test_service_worker_sans_cache_api(env_trone: dict[str, Any]) -> None:
         code = r_sw.text
 
     assert "SW_VERSION" in code
-    assert "trone-v0.4-assistant" in code
+    assert "trone-v0.5-assistant" in code
     assert 'startsWith("/api/")' in code
     assert 'self.skipWaiting()' in code
     assert 'self.clients.claim()' in code
@@ -791,3 +791,603 @@ assert.strictEqual(mod.calculerDelaiReprise(10, false), 5000);
     assert node is not None
     res = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"Échec Node Flux :\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+
+
+HARNAIS_JS_PATH = RACINE_DEPOT / "tests" / "harnais_dom_assistant.js"
+
+
+def _executer_node(script: str) -> None:
+    node = _node_binaire()
+    assert node is not None
+    res = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Échec Node :\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+
+
+@pytest.mark.skipif(_node_binaire() is None, reason="Moteur JavaScript node indisponible sans installation")
+def test_js_double_entree_un_seul_tour() -> None:
+    """Double Entrée, Entrée+clic, exemples et Résumer le rapport partagent un verrou ; texte rendu en cas d'échec."""
+    script = f"""
+const assert = require("assert");
+const {{ creerHarnais }} = require({str(HARNAIS_JS_PATH)!r});
+
+(async () => {{
+  let resoudrePost = null;
+  let posts = 0;
+  let echouerProchainPost = false;
+
+  const h = creerHarnais({{
+    fetchHandler(req) {{
+      if (req.url === "/api/assistant/tours" && req.method === "POST") {{
+        posts += 1;
+        if (echouerProchainPost) {{
+          echouerProchainPost = false;
+          return {{ status: 502, json: {{ code: "ERREUR_ASSISTANT", message: "Serveur occupé" }} }};
+        }}
+        return new Promise((resolve) => {{
+          resoudrePost = () => resolve({{ status: 201, json: {{ conversation_id: "conv-1", tour_id: "tour-1" }} }});
+        }});
+      }}
+      if (req.url.includes("/evenements")) {{
+        return {{ status: 200, json: {{ evenements: [{{ n: 1, type: "accuse", contenu: "Reçu" }}], curseur: 1, fini: false }} }};
+      }}
+    }},
+  }});
+
+  await h.viderMicrotaches();
+  const saisie = h.document.getElementById("assistant-saisie");
+  const btnEnvoyer = h.document.getElementById("assistant-envoyer");
+  const form = h.document.getElementById("assistant-formulaire");
+  const exemple = h.document.querySelector(".assistant-exemple");
+
+  // 1. Double Entrée rapide + submit avant le retour du serveur -> 1 seul POST
+  saisie.value = "Première question importante";
+  saisie.dispatchEvent({{ type: "keydown", key: "Enter", shiftKey: false, isComposing: false }});
+  saisie.value = "Deuxième frappe avant retour";
+  saisie.dispatchEvent({{ type: "keydown", key: "Enter", shiftKey: false, isComposing: false }});
+  form.dispatchEvent({{ type: "submit" }});
+
+  assert.strictEqual(posts, 1, "Deux pressions rapides sur Entrée ne doivent créer qu'un seul tour");
+  assert.strictEqual(btnEnvoyer.disabled, true, "Le bouton Envoyer doit être verrouillé pendant la requête");
+  assert.strictEqual(exemple.disabled, true, "Les exemples doivent être verrouillés pendant la requête");
+
+  resoudrePost();
+  await h.viderMicrotaches();
+
+  // 2. Nouveau + échec réseau : le texte saisi doit être rendu à Massi et le verrou libéré
+  h.document.getElementById("assistant-btn-nouveau").click();
+  await h.viderMicrotaches();
+  echouerProchainPost = true;
+  saisie.value = "Question à ne pas perdre";
+  saisie.dispatchEvent({{ type: "keydown", key: "Enter", shiftKey: false, isComposing: false }});
+  await h.viderMicrotaches();
+
+  assert.strictEqual(saisie.value, "Question à ne pas perdre", "Le texte saisi doit être rendu en cas d'échec");
+  assert.strictEqual(btnEnvoyer.disabled, false, "Le verrou doit être libéré après échec");
+  assert.strictEqual(exemple.disabled, false, "Les exemples doivent être réactivés après échec");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    _executer_node(script)
+
+
+@pytest.mark.skipif(_node_binaire() is None, reason="Moteur JavaScript node indisponible sans installation")
+def test_js_reprise_relit_depuis_zero() -> None:
+    """`sessionStorage` ne conserve que conversation_id et tour_id (jamais curseur) et la reprise relit depuis `apres=0`."""
+    script = f"""
+const assert = require("assert");
+const {{ creerHarnais }} = require({str(HARNAIS_JS_PATH)!r});
+
+(async () => {{
+  const appelsEv = [];
+  const h = creerHarnais({{
+    sessionInitiale: {{ conversation_id: "conv-rep", tour_id: "tour-rep", curseur: 42 }},
+    fetchHandler(req) {{
+      if (req.url === "/api/assistant/conversations/conv-rep") {{
+        return {{
+          status: 200,
+          json: {{
+            conversation: {{
+              conversation_id: "conv-rep",
+              tour_actif: "tour-rep",
+              tours: [{{ tour_id: "tour-rep", question: "Reprise ?", etat: "en_cours" }}],
+              commandes: [],
+            }},
+          }},
+        }};
+      }}
+      if (req.url.includes("/evenements")) {{
+        appelsEv.push(req.url);
+        return {{
+          status: 200,
+          json: {{
+            evenements: [
+              {{ n: 1, type: "lecture", contenu: "hub/ROADMAP.md" }},
+              {{ n: 2, type: "texte", contenu: "Début conservé après rechargement." }},
+            ],
+            curseur: 2,
+            fini: false,
+          }},
+        }};
+      }}
+    }},
+  }});
+
+  await h.viderMicrotaches();
+
+  assert(appelsEv.length >= 1, "Le lecteur de reprise doit interroger les événements");
+  assert(
+    appelsEv[0].endsWith("?apres=0"),
+    `La reprise doit relire depuis apres=0 (reçu ${{appelsEv[0]}})`
+  );
+
+  // Vérifie que sessionStorage ne contient QUE conversation_id et tour_id (pas de curseur)
+  const stocke = JSON.parse(h.sessionStorage.getItem("trone.assistant.session"));
+  assert.deepStrictEqual(Object.keys(stocke).sort(), ["conversation_id", "tour_id"]);
+  assert.strictEqual(stocke.conversation_id, "conv-rep");
+  assert.strictEqual(stocke.tour_id, "tour-rep");
+  assert.strictEqual("curseur" in stocke, false);
+
+  // Le texte et la lecture antérieurs sont bien présents dans le DOM
+  const texteDom = h.document.getElementById("assistant-messages").textContent;
+  assert(texteDom.includes("Début conservé après rechargement."));
+  assert(texteDom.includes("1 fichier lu"));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    _executer_node(script)
+
+
+@pytest.mark.skipif(_node_binaire() is None, reason="Moteur JavaScript node indisponible sans installation")
+def test_js_un_seul_lecteur() -> None:
+    """Un seul lecteur actif par tour, même avec reprise/visibilité ; cadence ralentie à 2 s page cachée et reprise immédiate."""
+    script = f"""
+const assert = require("assert");
+const {{ creerHarnais }} = require({str(HARNAIS_JS_PATH)!r});
+
+(async () => {{
+  const appelsEv = [];
+  const h = creerHarnais({{
+    sessionInitiale: {{ conversation_id: "conv-u", tour_id: "tour-u" }},
+    fetchHandler(req) {{
+      if (req.url === "/api/assistant/conversations/conv-u") {{
+        return {{
+          status: 200,
+          json: {{
+            conversation: {{
+              conversation_id: "conv-u",
+              tour_actif: "tour-u",
+              tours: [{{ tour_id: "tour-u", question: "Test lecteur", etat: "en_cours" }}],
+              commandes: [],
+            }},
+          }},
+        }};
+      }}
+      if (req.url.includes("/evenements")) {{
+        appelsEv.push(req.url);
+        return {{
+          status: 200,
+          json: {{ evenements: [], curseur: 0, fini: false }},
+        }};
+      }}
+    }},
+  }});
+
+  await h.viderMicrotaches(12);
+  // Ouvrir le panneau ne doit pas lancer un second lecteur
+  h.document.getElementById("ouvrir-assistant-centre").click();
+  await h.viderMicrotaches(12);
+  assert.strictEqual(appelsEv.length, 1, "Un seul appel initial attendu");
+
+  // En mode visible : 300 ms -> exactement 1 appel supplémentaire (pas 2)
+  await h.avancerTemps(300);
+  assert.strictEqual(appelsEv.length, 2, "Exactement 1 lecteur doit sonder à 300 ms");
+
+  // Page cachée : cadence passe à 2000 ms (rien à 300 ms ni 1000 ms, 1 appel à 2000 ms)
+  h.document.hidden = true;
+  await h.avancerTemps(300);
+  const apresPassageCache = appelsEv.length;
+  await h.avancerTemps(1000);
+  assert.strictEqual(appelsEv.length, apresPassageCache, "Aucun sondage rapide quand la page est cachée");
+  await h.avancerTemps(1000);
+  assert.strictEqual(appelsEv.length, apresPassageCache + 1, "Un seul sondage au bout de 2000 ms");
+
+  // Retour au premier plan (visibilitychange) -> reprise immédiate
+  const avantRetour = appelsEv.length;
+  h.document.hidden = false;
+  h.document.dispatchEvent({{ type: "visibilitychange" }});
+  await h.viderMicrotaches(8);
+  assert.strictEqual(appelsEv.length, avantRetour + 1, "visibilitychange doit sonder immédiatement");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    _executer_node(script)
+
+
+@pytest.mark.skipif(_node_binaire() is None, reason="Moteur JavaScript node indisponible sans installation")
+def test_js_plein_ecran_inert_et_focus() -> None:
+    """Sous 800 px : fond inert, role=dialog, aria-modal=true et piège Tab ; au-dessus : complementary non modal."""
+    script = f"""
+const assert = require("assert");
+const {{ creerHarnais }} = require({str(HARNAIS_JS_PATH)!r});
+
+(async () => {{
+  // 1. Petit écran (700 px)
+  const h = creerHarnais({{ largeur: 700 }});
+  await h.viderMicrotaches();
+  const cadre = h.document.querySelector(".cadre");
+  const panneau = h.document.getElementById("panneau-assistant");
+  const btnOuvrir = h.document.getElementById("ouvrir-assistant-centre");
+  const btnHistorique = h.document.getElementById("assistant-btn-historique");
+  const btnEnvoyer = h.document.getElementById("assistant-envoyer");
+
+  btnOuvrir.focus();
+  btnOuvrir.click();
+  await h.viderMicrotaches();
+
+  assert.strictEqual(panneau.hidden, false);
+  assert.strictEqual(panneau.getAttribute("role"), "dialog");
+  assert.strictEqual(panneau.getAttribute("aria-modal"), "true");
+  assert.strictEqual(cadre.inert, true);
+
+  // Piège Tab : depuis le dernier élément focusable -> boucle vers le premier ; Maj+Tab -> boucle vers le dernier
+  btnEnvoyer.focus();
+  panneau.dispatchEvent({{ type: "keydown", key: "Tab", shiftKey: false }});
+  assert.strictEqual(h.document.activeElement, btnHistorique, "Tab depuis le dernier contrôle doit revenir au premier");
+
+  btnHistorique.focus();
+  panneau.dispatchEvent({{ type: "keydown", key: "Tab", shiftKey: true }});
+  assert.strictEqual(h.document.activeElement, btnEnvoyer, "Maj+Tab depuis le premier contrôle doit aller au dernier");
+
+  // Échap ferme, lève inert et rend le focus au déclencheur
+  h.document.dispatchEvent({{ type: "keydown", key: "Escape" }});
+  await h.viderMicrotaches();
+  assert.strictEqual(panneau.hidden, true);
+  assert.strictEqual(cadre.inert, false);
+  assert.strictEqual(panneau.getAttribute("role"), "complementary");
+  assert.strictEqual(panneau.getAttribute("aria-modal"), null);
+  assert.strictEqual(h.document.activeElement, btnOuvrir);
+
+  // 2. Grand écran (1280 px) -> reste complementary non modal et fond non inert
+  const hDesktop = creerHarnais({{ largeur: 1280 }});
+  await hDesktop.viderMicrotaches();
+  hDesktop.document.getElementById("ouvrir-assistant-centre").click();
+  await hDesktop.viderMicrotaches();
+  const pDesk = hDesktop.document.getElementById("panneau-assistant");
+  assert.strictEqual(pDesk.getAttribute("role"), "complementary");
+  assert.strictEqual(pDesk.getAttribute("aria-modal"), null);
+  assert.strictEqual(hDesktop.document.querySelector(".cadre").inert, false);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    _executer_node(script)
+
+
+@pytest.mark.skipif(_node_binaire() is None, reason="Moteur JavaScript node indisponible sans installation")
+def test_js_plan_etude_defilement_avant_validation() -> None:
+    """« Valider le plan d'étude » reste désactivé tant que le plan n'a pas défilé jusqu'au bout, ou actif aussitôt s'il tient à l'écran."""
+    script = f"""
+const assert = require("assert");
+const {{ creerHarnais }} = require({str(HARNAIS_JS_PATH)!r});
+
+(async () => {{
+  const h = creerHarnais({{
+    sessionInitiale: {{ conversation_id: "conv-plan", tour_id: null }},
+    fetchHandler(req) {{
+      if (req.url === "/api/assistant/conversations/conv-plan") {{
+        return {{
+          status: 200,
+          json: {{
+            conversation: {{
+              conversation_id: "conv-plan",
+              tour_actif: null,
+              tours: [],
+              commandes: [{{
+                id: "etu-1",
+                titre: "Étude cache",
+                depot: "trone",
+                nature: "etude",
+                etat: "etude_plan_propose",
+                revision: 2,
+                classee: false,
+              }}],
+            }},
+          }},
+        }};
+      }}
+      if (req.url === "/api/commandes/etu-1") {{
+        return {{
+          status: 200,
+          json: {{
+            commande: {{
+              id: "etu-1",
+              titre: "Étude cache",
+              depot: "trone",
+              nature: "etude",
+              etat: "etude_plan_propose",
+              revision: 2,
+              plan_etude_markdown: "# Plan\\n\\n```bash\\necho une_ligne_tres_longue_sans_coupure\\n```\\n",
+            }},
+          }},
+        }};
+      }}
+    }},
+  }});
+
+  await h.viderMicrotaches(12);
+  // 1. Plan qui déborde : bouton désactivé avant défilement, actif une fois en bas
+  const origCreate = h.document.createElement.bind(h.document);
+  let simulerLong = true;
+  h.document.createElement = (tag) => {{
+    const el = origCreate(tag);
+    const origSetAttr = el.setAttribute.bind(el);
+    el.setAttribute = (k, v) => {{
+      origSetAttr(k, v);
+      if (k === "class" && String(v).includes("vue-plan-corps")) {{
+        el.clientHeight = 300;
+        el.scrollHeight = simulerLong ? 900 : 200;
+        el.scrollTop = 0;
+      }}
+    }};
+    return el;
+  }};
+
+  const btnPlan = h.document.querySelector(".carte-commande-liee button");
+  assert(btnPlan, "Le bouton Voir le plan d'étude doit être rendu");
+  btnPlan.click();
+  await h.viderMicrotaches(12);
+
+  const panneauPal = h.document.getElementById("palette-panneau");
+  const corpsPlan = panneauPal.querySelector(".vue-plan-corps");
+  assert(corpsPlan, "Le plan d'étude doit avoir un conteneur scrollable .vue-plan-corps");
+  const btnValider = panneauPal.querySelectorAll("button").find((b) => b.textContent.includes("Valider le plan d'étude"));
+  assert(btnValider, "Le bouton Valider le plan d'étude doit exister");
+  assert.strictEqual(btnValider.disabled, true, "Désactivé avant défilement jusqu'en bas");
+
+  // Défilement partiel -> toujours désactivé
+  corpsPlan.scrollTop = 200;
+  corpsPlan.dispatchEvent({{ type: "scroll" }});
+  assert.strictEqual(btnValider.disabled, true, "Toujours désactivé au milieu du plan");
+
+  // Défilement jusqu'au bout -> activé
+  corpsPlan.scrollTop = 600;
+  corpsPlan.dispatchEvent({{ type: "scroll" }});
+  assert.strictEqual(btnValider.disabled, false, "Activé après défilement jusqu'à la fin");
+
+  // 2. Plan court qui tient entièrement à l'écran -> actif immédiatement
+  simulerLong = false;
+  btnPlan.click();
+  await h.viderMicrotaches(12);
+  const btnValider2 = h.document
+    .getElementById("palette-panneau")
+    .querySelectorAll("button")
+    .find((b) => b.textContent.includes("Valider le plan d'étude"));
+  assert.strictEqual(btnValider2.disabled, false, "Activé tout de suite si le plan tient entièrement à l'écran");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    _executer_node(script)
+
+
+@pytest.mark.skipif(_node_binaire() is None, reason="Moteur JavaScript node indisponible sans installation")
+def test_aucun_etat_brut_affiche() -> None:
+    """Aucun état brut (`spec_en_cours`, `echec`, `etude_plan_propose`, …) n'est affiché ; la carte de proposition montre l'état actuel de sa commande."""
+    script = f"""
+const assert = require("assert");
+const {{ creerHarnais }} = require({str(HARNAIS_JS_PATH)!r});
+
+(async () => {{
+  const h = creerHarnais({{
+    sessionInitiale: {{ conversation_id: "conv-etats", tour_id: null }},
+    fetchHandler(req) {{
+      if (req.url === "/api/assistant/conversations/conv-etats") {{
+        return {{
+          status: 200,
+          json: {{
+            conversation: {{
+              conversation_id: "conv-etats",
+              tour_actif: null,
+              tours: [{{
+                tour_id: "tour-1",
+                question: "Lance la commande",
+                reponse: "Proposition prête.",
+                etat: "fini",
+                propositions: [{{
+                  type: "commande",
+                  depot: "trone",
+                  titre: "Corriger le tri",
+                  texte: "Détails",
+                }}],
+                actions: {{
+                  "0": {{
+                    index: 0,
+                    resultat: {{
+                      type: "commande",
+                      id: "cmd-001",
+                      commande_id: "cmd-001",
+                      etat: "spec_en_cours",
+                    }},
+                  }},
+                }},
+              }}],
+              commandes: [
+                {{ id: "cmd-001", titre: "Corriger le tri", depot: "trone", nature: "modification", etat: "livree", classee: false, revision: 3 }},
+                {{ id: "cmd-002", titre: "Analyse ko", depot: "trone", nature: "analyse", etat: "echec", classee: false, revision: 1 }},
+                {{ id: "etu-003", titre: "Étude cache", depot: "trone", nature: "etude", etat: "etude_plan_propose", classee: false, revision: 2 }},
+                {{ id: "cmd-004", titre: "Spec en route", depot: "trone", nature: "modification", etat: "spec_en_cours", classee: false, revision: 1 }},
+              ],
+            }},
+          }},
+        }};
+      }}
+      if (req.url === "/api/commandes/etu-003") {{
+        return {{
+          status: 200,
+          json: {{
+            commande: {{
+              id: "etu-003",
+              titre: "Étude cache",
+              depot: "trone",
+              nature: "etude",
+              etat: "etude_plan_propose",
+              revision: 2,
+              plan_etude_markdown: "# Plan\\n\\n- Étape 1\\n",
+            }},
+          }},
+        }};
+      }}
+    }},
+  }});
+
+  await h.viderMicrotaches(12);
+
+  const texteMessages = h.document.getElementById("assistant-messages").textContent;
+  const texteCommandes = h.document.getElementById("assistant-commandes-liees").textContent;
+
+  // La carte de proposition exécutée montre l'état ACTUEL de cmd-001 ("livrée"), pas celui du clic ("spec_en_cours")
+  assert(texteMessages.includes("livrée"), `La carte proposition doit montrer l'état actuel 'livrée' (reçu: ${{texteMessages}})`);
+  assert(!texteMessages.includes("spec_en_cours"), "Aucun état brut dans les cartes de propositions");
+
+  // Aucun état brut dans les commandes liées
+  for (const brut of ["spec_en_cours", "echec", "etude_plan_propose", "analyse_en_cours", "rapport_pret"]) {{
+    assert(!texteCommandes.includes(brut), `État brut ${{brut}} affiché dans les commandes liées : ${{texteCommandes}}`);
+  }}
+  assert(texteCommandes.includes("en échec"));
+  assert(texteCommandes.includes("spec en cours"));
+  assert(texteCommandes.toLowerCase().includes("plan d'étude à valider"));
+
+  // Ouvre aussi le plan d'étude et vérifie l'absence d'état brut dans les métadonnées
+  const btnPlan = h.document.querySelector('[data-commande-id="etu-003"] button');
+  btnPlan.click();
+  await h.viderMicrotaches(12);
+  const textePlan = h.document.getElementById("palette-panneau").textContent;
+  assert(!textePlan.includes("etude_plan_propose"), `État brut dans la vue plan : ${{textePlan}}`);
+  assert(textePlan.toLowerCase().includes("plan d'étude à valider"));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    _executer_node(script)
+
+
+def test_css_saisie_en_bas_listes_plan_et_tableaux(env_trone: dict[str, Any]) -> None:
+    """Vérifie les corrections CSS vues dans Chrome : saisie collée en bas, listes normales, wrap plan, tableaux étroits."""
+    css = (RACINE_DEPOT / "src" / "trone" / "web" / "static" / "style.css").read_text(encoding="utf-8")
+
+    # 10. Panneau en flex colonne + fil qui prend l'espace restant -> saisie toujours en bas
+    bloc_panneau = css.split(".panneau-assistant {", 1)[1].split("}", 1)[0]
+    assert "display: flex;" in bloc_panneau
+    assert "flex-direction: column;" in bloc_panneau
+    bloc_fil = css.split(".assistant-fil {", 1)[1].split("}", 1)[0]
+    assert "flex: 1" in bloc_fil
+    assert "min-height: 0" in bloc_fil
+
+    # 11. .palette li ne doit plus cibler les listes Markdown .md-liste dans plan/rapport
+    assert ".palette li {" not in css
+    assert "list-style-type: disc" in css
+    assert "list-style-type: decimal" in css
+
+    # 12. Blocs de code du plan d'étude reviennent à la ligne
+    assert ".vue-plan-etude .md-code-bloc" in css
+    bloc_plan_code = css.split(".vue-plan-etude .md-code-bloc", 1)[1].split("}", 1)[0]
+    assert "white-space: pre-wrap" in bloc_plan_code
+
+    # 13. Tableaux étroits : pas de coupure au milieu d'un mot ordinaire, défilement horizontal
+    bloc_td = css.split(".md-table th,\n.md-table td {", 1)[1].split("}", 1)[0]
+    assert "word-break: normal" in bloc_td
+    assert "overflow-wrap: normal" in bloc_td
+
+
+@pytest.mark.skipif(_node_binaire() is None, reason="Moteur JavaScript node indisponible sans installation")
+def test_js_chemins_code_coupes_apres_slash_et_ligne_montree() -> None:
+    """`code/<depot>/...:12-20` est reconnu comme source, les chemins insèrent `<wbr>` après `/`, et la ligne citée est marquée."""
+    script = f"""
+const assert = require("assert");
+const mod = require({str(APP_JS_PATH)!r});
+const {{ creerHarnais }} = require({str(HARNAIS_JS_PATH)!r});
+
+// 1. Reconnaissance de code/<depot>/...:12-20 et rejet de code/seul.py
+assert.deepStrictEqual(
+  mod.estCheminSourceCarte("code/trone/src/trone/web/app.py:12-20"),
+  {{ chemin: "code/trone/src/trone/web/app.py", lignes: "12-20" }}
+);
+assert.strictEqual(mod.estCheminSourceCarte("code/app.py"), null);
+assert.strictEqual(mod.estCheminSourceCarte("code/trone/.env"), null);
+assert.strictEqual(mod.estCheminSourceCarte("code/trone/JETON.txt"), null);
+
+(async () => {{
+  const h = creerHarnais({{
+    fetchHandler(req) {{
+      if (req.url.startsWith("/api/assistant/source?")) {{
+        return {{
+          status: 200,
+          json: {{
+            chemin: "code/trone/src/app.py",
+            racine: "code",
+            taille: 120,
+            ligne_debut: 2,
+            ligne_fin: 3,
+            contenu: "ligne 1\\nligne 2 cible\\nligne 3 cible\\nligne 4\\n",
+          }},
+        }};
+      }}
+    }},
+  }});
+  await h.viderMicrotaches();
+
+  // Rendu Markdown avec un chemin code/ et un tableau
+  const frag = mod.rendreMarkdown(
+    "| Fichier | Note |\\n| --- | --- |\\n| `code/trone/src/app.py:2-3` | motordinaire |\\n",
+    {{ doc: h.document, onSource: () => {{}} }}
+  );
+  const wbrs = [];
+  (function marcher(n) {{
+    if (n.tagName === "WBR") wbrs.push(n);
+    for (const c of n.children || []) marcher(c);
+  }})(frag);
+  assert(wbrs.length >= 3, "Les chemins en code doivent insérer des <wbr> après /");
+  assert(frag.textContent.includes("code/trone/src/app.py:2-3"), "textContent du chemin reste intact");
+
+  // Clique sur une source citée dans une conversation -> la vue source affiche et surligne les lignes 2-3
+  const h2 = creerHarnais({{
+    sessionInitiale: {{ conversation_id: "conv-src", tour_id: null }},
+    fetchHandler(req) {{
+      if (req.url === "/api/assistant/conversations/conv-src") {{
+        return {{
+          status: 200,
+          json: {{
+            conversation: {{
+              conversation_id: "conv-src",
+              tour_actif: null,
+              tours: [{{
+                tour_id: "tour-1",
+                question: "Montre la ligne",
+                reponse: "Voir `code/trone/src/app.py:2-3`.",
+                etat: "fini",
+                propositions: [],
+                actions: {{}},
+              }}],
+              commandes: [],
+            }},
+          }},
+        }};
+      }}
+      if (req.url.startsWith("/api/assistant/source?")) {{
+        return {{
+          status: 200,
+          json: {{
+            chemin: "code/trone/src/app.py",
+            racine: "code",
+            taille: 120,
+            ligne_debut: 2,
+            ligne_fin: 3,
+            contenu: "ligne 1\\nligne 2 cible\\nligne 3 cible\\nligne 4\\n",
+          }},
+        }};
+      }}
+    }},
+  }});
+  await h2.viderMicrotaches();
+  const btnSrc = h2.document.querySelector(".source-bouton");
+  assert(btnSrc, "Le bouton source code/trone/src/app.py:2-3 doit être rendu");
+  btnSrc.click();
+  await h2.viderMicrotaches();
+  const cibles = h2.document.getElementById("palette-panneau").querySelectorAll(".source-ligne-cible");
+  assert.strictEqual(cibles.length, 2, "Les lignes 2 et 3 doivent être mises en évidence");
+  assert.deepStrictEqual(cibles.map((c) => c.dataset.ligne), ["2", "3"]);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    _executer_node(script)
+
