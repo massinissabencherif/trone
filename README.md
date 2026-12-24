@@ -21,6 +21,7 @@ archives = "~/Desktop/archives"
 depot_banc = "~/Desktop/banc"
 hub_mcp = "~/Desktop/hub-mcp"
 atelier = "~/Desktop/atelier/src"
+assistant = "~/Desktop/assistant/src"
 
 [serveur]
 adresse = "127.0.0.1" # seule adresse autorisée en v0
@@ -69,5 +70,6 @@ trone verifier-promotion <id>       # Vérifie la signature SSH forge-trone au r
 
 - `GET /api/sante` répond sans authentification (avec en-tête `Host: 127.0.0.1:8766` exact) avec `{"version_api": 1, "ok": true, "service": "trone", "instance": "<jeton>"}`.
 - `GET /api/vue` expose la vue opératoire complète (7 stations, états composites, flux réels, arbitre, rail, idées, options d'ordres et feuille de route), rafraîchie toutes les 10 s par l'écran web sans perdre la porte, la lentille ni le focus.
-- Commandes de l'Atelier : `GET /api/commandes`, `GET /api/commandes/{id}`, `POST /api/commandes`, et `POST /api/commandes/{id}/{valider-spec,corriger-spec,lancer-fabrication,accepter,renvoyer,abandonner,reessayer,reprendre}` (identifiants validés, erreurs de l'Atelier relayées avec leur code).
+- Commandes et orchestrations de l'Atelier : `GET /api/commandes`, `GET /api/commandes/{id}`, `POST /api/commandes`, `GET /api/commandes/{id}/rapport` (texte brut dans du JSON), et `POST /api/commandes/{id}/{valider-spec,corriger-spec,lancer-fabrication,accepter,renvoyer,abandonner,reessayer,reprendre,valider-plan-etude,corriger-plan-etude,classer}` (identifiants validés, erreurs de l'Atelier relayées avec leur code).
+- Assistant de la Forge (import confiné depuis `chemins.assistant`, défaut `~/Desktop/assistant/src` ; absent ou cassé, le reste du Trône fonctionne et ces routes répondent `503 ASSISTANT_INDISPONIBLE`) : `POST /api/assistant/tours`, `GET /api/assistant/conversations`, `GET /api/assistant/conversations/{id}` (inclut les commandes liées), `GET /api/assistant/conversations/{id}/tours/{tour}/evenements?apres=N`, `POST /api/assistant/conversations/{id}/tours/{tour}/arreter`, et `POST /api/assistant/propositions/executer` (corps strictement réduit à `conversation_id`, `tour_id`, `index`, exécution idempotente avec réservation durable).
 - Les autres routes `/api/…` acceptent soit le navigateur (même origine + `Sec-Fetch-Site: same-origin` + `X-Trone-CSRF`), soit un client natif local via `Authorization: Bearer <jeton>` lu dans `~/.labo-ia/trone/jeton` (créé en mode `0600` au premier démarrage, refusé si un en-tête `Origin` est présent).

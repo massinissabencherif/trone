@@ -99,6 +99,7 @@ class Config:
     depot_banc: Path = field(default_factory=lambda: Path.home() / "Desktop" / "banc")
     hub_mcp: Path = field(default_factory=lambda: Path.home() / "Desktop" / "hub-mcp")
     atelier: Path = field(default_factory=lambda: Path.home() / "Desktop" / "atelier" / "src")
+    assistant: Path = field(default_factory=lambda: Path.home() / "Desktop" / "assistant" / "src")
     adresse: str = ADRESSE_DEFAUT
     port: int = PORT_DEFAUT
     cle_publique: str = ""
@@ -171,6 +172,18 @@ class Config:
         return self.labo / "atelier" / "depots.toml"
 
     @property
+    def assistant_dossier(self) -> Path:
+        return self.labo / "assistant"
+
+    @property
+    def assistant_config_chemin(self) -> Path:
+        return self.assistant_dossier / "config.toml"
+
+    @property
+    def reservations_propositions_dossier(self) -> Path:
+        return self.dossier_trone / "propositions_reservations"
+
+    @property
     def url_base(self) -> str:
         return f"http://{self.adresse}:{self.port}"
 
@@ -199,6 +212,7 @@ class Config:
             "depot_banc": str(self.depot_banc),
             "hub_mcp": str(self.hub_mcp),
             "atelier": str(self.atelier),
+            "assistant": str(self.assistant),
             "adresse": self.adresse,
             "port": self.port,
             "cle_publique": self.cle_publique,
@@ -246,6 +260,7 @@ def charger_config(chemin: Path | None = None) -> Config:
     depot_banc = _chemin(_lire_cle(donnees, "chemins", "depot_banc", bureau / "banc"))
     hub_mcp = _chemin(_lire_cle(donnees, "chemins", "hub_mcp", bureau / "hub-mcp"))
     atelier = _chemin(_lire_cle(donnees, "chemins", "atelier", bureau / "atelier" / "src"))
+    assistant = _chemin(_lire_cle(donnees, "chemins", "assistant", bureau / "assistant" / "src"))
 
     adresse_brute = _lire_cle(donnees, "serveur", "adresse", ADRESSE_DEFAUT)
     if not isinstance(adresse_brute, str) or adresse_brute.strip() != ADRESSE_DEFAUT:
@@ -301,6 +316,7 @@ def charger_config(chemin: Path | None = None) -> Config:
         depot_banc=depot_banc,
         hub_mcp=hub_mcp,
         atelier=atelier,
+        assistant=assistant,
         adresse=adresse,
         port=port_brut,
         cle_publique=cle_publique,
