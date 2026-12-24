@@ -1,9 +1,11 @@
 "use strict";
 
 /* Service Worker minimal du Trône de la Forge.
- * Aucun cache de /api, /actions ou /fragments.
+ * Aucun cache de /api/, /actions ou /fragments (zéro Cache API).
  * Affiche uniquement la page de secours lorsque le serveur local est arrêté.
  */
+
+const SW_VERSION = "trone-v0.5.1-assistant";
 
 const PAGE_ARRETE = `<!DOCTYPE html>
 <html lang="fr">
@@ -42,12 +44,15 @@ self.addEventListener("fetch", (event) => {
   const req = event.request;
   const url = new URL(req.url);
 
-  // Ne jamais intercepter ni mettre en cache /api, /actions, /fragments ou les mutations
+  // Ne jamais intercepter ni mettre en cache /api/, /actions, /fragments ou les mutations
   if (
     req.method !== "GET" ||
-    url.pathname.startsWith("/api") ||
-    url.pathname.startsWith("/actions") ||
-    url.pathname.startsWith("/fragments")
+    url.pathname === "/api" ||
+    url.pathname.startsWith("/api/") ||
+    url.pathname === "/actions" ||
+    url.pathname.startsWith("/actions/") ||
+    url.pathname === "/fragments" ||
+    url.pathname.startsWith("/fragments/")
   ) {
     return;
   }

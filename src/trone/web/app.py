@@ -95,6 +95,29 @@ _STATUT_PAR_CODE: dict[str, int] = {
     "SIGNATURE_EXPIREE": 408,
     "ERREUR_QUOTAS": 503,
     "ATELIER_INDISPONIBLE": 503,
+    "ASSISTANT_INDISPONIBLE": 503,
+    "RAPPORT_INDISPONIBLE": 404,
+    "COMMANDE_CORROMPUE": 500,
+    "DEMANDE_INVALIDE": 400,
+    "DEPOT_ABSENT": 409,
+    "DEPOT_GIT_INVALIDE": 409,
+    "NETTOYAGE_INCOMPLET": 500,
+    "SORTIE_ARCHITECTE_INVALIDE": 502,
+    "NON_IMPLEMENTE": 501,
+    "IDENTIFIANT_INVALIDE": 400,
+    "LIEN_SYMBOLIQUE_INTERDIT": 403,
+    "SOURCE_REFUSEE": 403,
+    "SOURCE_INTROUVABLE": 404,
+    "SOURCE_TROP_VOLUMINEUSE": 413,
+    "TOUR_ACTIF_EXISTANT": 409,
+    "CONVERSATION_INTROUVABLE": 404,
+    "TOUR_INTROUVABLE": 404,
+    "PROPOSITION_INTROUVABLE": 404,
+    "PROPOSITION_INVALIDE": 400,
+    "EXECUTION_INCERTAINE": 409,
+    "ERREUR_STOCKAGE": 500,
+    "ERREUR_INTERNE": 500,
+    "ERREUR_ASSISTANT": 502,
     "ERREUR_INTEGRATION": 502,
     "ERREUR_DELEGATION": 502,
     "ERREUR_VERIFICATION": 502,
@@ -238,6 +261,8 @@ def _charger_config_effective() -> Config:
 
 
 _RE_IDENT_STRICT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_RE_IDENT_ASSISTANT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_RE_CURSEUR_POSITIF = re.compile(r"^[0-9]{1,12}$")
 _RE_LIEN_VEILLE_ID = re.compile(r"^[0-9a-f]{16}$")
 
 
@@ -248,6 +273,19 @@ def est_ident_strict(valeur: Any) -> bool:
         and bool(_RE_IDENT_STRICT.fullmatch(valeur))
         and ".." not in valeur
     )
+
+
+def _est_ident_assistant(valeur: Any) -> bool:
+    return isinstance(valeur, str) and bool(_RE_IDENT_ASSISTANT.fullmatch(valeur))
+
+
+def _verifier_cles_autorisees(corps: dict[str, Any], autorisees: frozenset[str]) -> None:
+    inconnues = sorted(str(k) for k in corps if k not in autorisees)
+    if inconnues:
+        raise ErreurTrone(
+            "PARAMETRE_INVALIDE",
+            f"Champ(s) non autorisé(s) dans le corps JSON : {', '.join(inconnues)}.",
+        )
 
 
 def _preparer_cartes_affichage(cartes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -788,6 +826,154 @@ def creer_app(
         )
         return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
 
+    async def api_commande_rapport(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        res = await anyio.to_thread.run_sync(noyau.rapport_commande, c, ident)
+        return JSONResponse(
+            {
+                "version_api": noyau.VERSION_API,
+                "id": ident,
+                "markdown": res["markdown"],
+                "json": res["json"],
+            }
+        )
+
+    async def api_commande_valider_plan_etude(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        _verifier_cles_autorisees(corps, frozenset({"revision", "cle_idempotence"}))
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.valider_plan_etude(
+                c,
+                ident,
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_commande_corriger_plan_etude(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request)
+        _verifier_cles_autorisees(corps, frozenset({"remarque", "revision", "cle_idempotence"}))
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.corriger_plan_etude(
+                c,
+                ident,
+                corps.get("remarque"),
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_commande_classer(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_commande(request.path_params["ident"])
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        _verifier_cles_autorisees(corps, frozenset({"revision", "cle_idempotence"}))
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.classer_commande(
+                c,
+                ident,
+                revision=corps.get("revision"),
+                cle_idempotence=corps.get("cle_idempotence"),
+            )
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    # ── Routes API Assistant (/api/assistant/…) ──────────────────────────────
+
+    def _verifier_ident_assistant_route(valeur: str, libelle: str) -> str:
+        if not _est_ident_assistant(valeur):
+            raise ErreurTrone("PARAMETRE_INVALIDE", f"{libelle} invalide : {valeur!r}")
+        return valeur
+
+    async def api_assistant_demarrer_tour(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        corps = await _lire_corps_json(request)
+        _verifier_cles_autorisees(corps, frozenset({"message", "conversation_id"}))
+        message = corps.get("message")
+        conversation_id = corps.get("conversation_id")
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.demarrer_tour(c, conversation_id, message)
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, **res}, status_code=201)
+
+    async def api_assistant_conversations(_request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        res = await anyio.to_thread.run_sync(noyau.conversations_assistant, c)
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_assistant_conversation(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_assistant_route(
+            request.path_params["ident"], "Identifiant de conversation"
+        )
+        res = await anyio.to_thread.run_sync(noyau.conversation_assistant, c, ident)
+        return JSONResponse({"version_api": noyau.VERSION_API, "conversation": res})
+
+    async def api_assistant_evenements(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_assistant_route(
+            request.path_params["ident"], "Identifiant de conversation"
+        )
+        tour_id = _verifier_ident_assistant_route(
+            request.path_params["tour"], "Identifiant de tour"
+        )
+        if "apres" not in request.query_params:
+            apres = 0
+        else:
+            apres_brut = request.query_params["apres"]
+            if not _RE_CURSEUR_POSITIF.fullmatch(apres_brut):
+                raise ErreurTrone(
+                    "PARAMETRE_INVALIDE",
+                    "Le paramètre 'apres' doit être un entier positif ou nul.",
+                )
+            apres = int(apres_brut)
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.lire_evenements_assistant(c, ident, tour_id, apres=apres)
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_assistant_arreter_tour(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        ident = _verifier_ident_assistant_route(
+            request.path_params["ident"], "Identifiant de conversation"
+        )
+        tour_id = _verifier_ident_assistant_route(
+            request.path_params["tour"], "Identifiant de tour"
+        )
+        corps = await _lire_corps_json(request, autoriser_vide=True)
+        _verifier_cles_autorisees(corps, frozenset())
+        res = await anyio.to_thread.run_sync(
+            noyau.arreter_tour_assistant, c, ident, tour_id
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_assistant_executer_proposition(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        corps = await _lire_corps_json(request)
+        # Seuls conversation_id, tour_id et index sont lus : tout autre champ client est ignoré.
+        conversation_id = corps.get("conversation_id")
+        tour_id = corps.get("tour_id")
+        index = corps.get("index")
+        res = await anyio.to_thread.run_sync(
+            lambda: noyau.executer_proposition(c, conversation_id, tour_id, index)
+        )
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
+    async def api_assistant_source(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        chemin = request.query_params.get("chemin")
+        if chemin is None or not chemin:
+            raise ErreurTrone("PARAMETRE_INVALIDE", "Le paramètre 'chemin' est obligatoire.")
+        res = await anyio.to_thread.run_sync(noyau.lire_source_assistant, c, chemin)
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
     # ── Routes HTML : Page unique, fragments htmx (10 s) et actions ──────────
 
     async def page_accueil(_request: Request) -> HTMLResponse:
@@ -1198,6 +1384,34 @@ def creer_app(
         Route("/api/commandes/{ident:str}/abandonner", api_commande_abandonner, methods=["POST"]),
         Route("/api/commandes/{ident:str}/reessayer", api_commande_reessayer, methods=["POST"]),
         Route("/api/commandes/{ident:str}/reprendre", api_commande_reprendre, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/rapport", api_commande_rapport, methods=["GET"]),
+        Route("/api/commandes/{ident:str}/valider-plan-etude", api_commande_valider_plan_etude, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/corriger-plan-etude", api_commande_corriger_plan_etude, methods=["POST"]),
+        Route("/api/commandes/{ident:str}/classer", api_commande_classer, methods=["POST"]),
+        # Assistant de la Forge
+        Route("/api/assistant/tours", api_assistant_demarrer_tour, methods=["POST"]),
+        Route("/api/assistant/conversations", api_assistant_conversations, methods=["GET"]),
+        Route("/api/assistant/conversations/{ident:str}", api_assistant_conversation, methods=["GET"]),
+        Route(
+            "/api/assistant/conversations/{ident:str}/tours/{tour:str}/evenements",
+            api_assistant_evenements,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/assistant/conversations/{ident:str}/tours/{tour:str}/arreter",
+            api_assistant_arreter_tour,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/assistant/propositions/executer",
+            api_assistant_executer_proposition,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/assistant/source",
+            api_assistant_source,
+            methods=["GET"],
+        ),
         # PWA, redirection externe validée et statiques
         Route("/sortie/veille/{ident:str}", route_sortie_veille, methods=["GET"]),
         Route("/manifest.webmanifest", route_manifest, methods=["GET"]),

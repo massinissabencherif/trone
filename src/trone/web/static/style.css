@@ -639,8 +639,10 @@ textarea.champ {
 
 /* ── palette ───────────────────────────────────────── */
 dialog.palette {
-  margin: 14vh auto 0;
-  width: min(560px, 92vw);
+  margin: 10vh auto 0;
+  width: min(680px, 92vw);
+  max-height: 82vh;
+  overflow-y: auto;
   background: var(--plan);
   color: var(--texte);
   border: 0;
@@ -671,13 +673,15 @@ dialog.palette::backdrop {
   outline: none;
 }
 
-.palette ul {
+.palette > #resultats,
+.feuille > ul {
   padding: 6px;
   max-height: 360px;
   overflow-y: auto;
 }
 
-.palette li {
+.palette > #resultats > li,
+.feuille > ul > li {
   list-style: none;
   display: flex;
   justify-content: space-between;
@@ -687,11 +691,12 @@ dialog.palette::backdrop {
   cursor: pointer;
 }
 
-.palette li[aria-selected="true"] {
+.palette > #resultats > li[aria-selected="true"] {
   background: var(--accent-doux);
 }
 
-.palette li .s {
+.palette > #resultats > li .s,
+.feuille > ul > li .s {
   color: var(--faible);
   font-size: 13px;
 }
@@ -701,7 +706,7 @@ dialog.palette::backdrop {
   padding: 16px 20px 18px;
 }
 
-.feuille li {
+.feuille > ul > li {
   cursor: default;
 }
 
@@ -734,7 +739,7 @@ dialog.palette::backdrop {
   opacity: 0;
   transition: opacity var(--vite);
   pointer-events: none;
-  z-index: 40;
+  z-index: 70;
 }
 
 .avis.vu {
@@ -763,6 +768,650 @@ dialog.palette::backdrop {
 .htmx-request .htmx-indicator,
 .htmx-request.htmx-indicator {
   display: inline-block;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── accès depuis le centre vers l'assistant ───────── */
+.centre-assistant {
+  margin-top: 16px;
+}
+
+.lien-assistant {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  color: var(--faible);
+  box-shadow: inset 0 0 0 1px var(--trait);
+  transition: color var(--vite), box-shadow var(--vite);
+}
+
+.lien-assistant:hover {
+  color: var(--texte);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.lien-assistant .raccourci {
+  font-size: 11px;
+  color: var(--accent);
+  padding: 0 5px;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px var(--trait);
+}
+
+/* ── panneau de l'assistant (droite sur ordinateur, plein écran < 800 px) ─── */
+body.assistant-ouvert .cadre {
+  padding-right: clamp(360px, 34vw, 460px);
+}
+
+body.assistant-ouvert .centre {
+  width: min(440px, 52%);
+}
+
+.panneau-assistant {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: clamp(360px, 34vw, 460px);
+  background: var(--plan);
+  border-left: 1px solid var(--trait);
+  display: flex;
+  flex-direction: column;
+  z-index: 35;
+}
+
+.assistant-tete {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--trait);
+}
+
+.assistant-tete h2 {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.assistant-tete-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.assistant-historique {
+  flex-shrink: 0;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--trait);
+  background: var(--fond);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.assistant-historique-titre {
+  font-size: 12px;
+  color: var(--faible);
+  margin-bottom: 8px;
+}
+
+.assistant-liste-conversations {
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+
+.assistant-liste-conversations li {
+  list-style: none;
+}
+
+.assistant-hist-item {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 13.5px;
+}
+
+.assistant-hist-item:hover,
+.assistant-hist-item.active {
+  background: var(--accent-doux);
+}
+
+.assistant-hist-titre {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assistant-hist-date {
+  flex-shrink: 0;
+}
+
+.assistant-hist-date,
+.assistant-hist-vide {
+  font-size: 12px;
+  color: var(--faible);
+  white-space: nowrap;
+}
+
+.assistant-indisponible {
+  flex-shrink: 0;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--trait);
+  background: var(--fond);
+  color: var(--alerte);
+  font-size: 13.5px;
+}
+
+.assistant-fil {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.assistant-vide {
+  display: grid;
+  gap: 12px;
+  padding: 8px 0;
+}
+
+.assistant-vide-intro {
+  color: var(--faible);
+  font-size: 14px;
+}
+
+.assistant-exemples {
+  display: grid;
+  gap: 8px;
+}
+
+.assistant-exemple {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--fond);
+  box-shadow: inset 0 0 0 1px var(--trait);
+  font-size: 13.5px;
+  color: var(--texte);
+  line-height: 1.4;
+}
+
+.assistant-exemple:hover {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.assistant-messages {
+  display: grid;
+  gap: 16px;
+}
+
+.assistant-tour {
+  display: grid;
+  gap: 10px;
+}
+
+.tour-question {
+  background: var(--fond);
+  border: 1px solid var(--trait);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 14px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tour-reponse {
+  display: grid;
+  gap: 8px;
+  padding-left: 2px;
+  min-width: 0;
+}
+
+.tour-lectures {
+  font-size: 12px;
+  color: var(--faible);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tour-propositions {
+  display: grid;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.carte-proposition {
+  background: var(--fond);
+  border: 1px solid var(--trait);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.proposition-entete {
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.proposition-corps {
+  display: grid;
+  gap: 6px;
+}
+
+.proposition-titre {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.proposition-texte {
+  font-size: 13.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.proposition-chemins {
+  font-size: 12.5px;
+  color: var(--faible);
+  word-break: break-word;
+}
+
+.proposition-pied {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.proposition-resultat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--pret);
+}
+
+.lien-commande {
+  font-size: 12.5px;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.assistant-commandes-liees {
+  display: grid;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--trait);
+}
+
+.commandes-liees-titre {
+  font-size: 12.5px;
+  color: var(--faible);
+  font-weight: 600;
+}
+
+.carte-commande-liee {
+  background: var(--fond);
+  border: 1px solid var(--trait);
+  border-radius: 8px;
+  padding: 11px 12px;
+  display: grid;
+  gap: 6px;
+}
+
+.carte-commande-liee.rapport-pret {
+  border-left: 3px solid var(--accent);
+}
+
+.commande-liee-meta {
+  font-size: 12px;
+  color: var(--faible);
+}
+
+.commande-liee-titre {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.commande-liee-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.assistant-saisie-zone {
+  flex-shrink: 0;
+  margin-top: auto;
+  padding: 12px 18px 14px;
+  border-top: 1px solid var(--trait);
+  display: grid;
+  gap: 8px;
+  background: var(--plan);
+}
+
+.assistant-tour-barre {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--faible);
+}
+
+.assistant-textarea {
+  min-height: 58px;
+  max-height: 180px;
+}
+
+.assistant-saisie-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.assistant-aide {
+  font-size: 12px;
+  color: var(--faible);
+}
+
+.geste-accent {
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--texte);
+}
+
+.geste-accent:hover:not(:disabled) {
+  background: var(--accent-doux);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.msg-erreur-inline {
+  color: var(--alerte);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* ── rendu Markdown sûr (réponses, rapports, plans) ─── */
+.md-contenu {
+  display: grid;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.55;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.md-contenu > * {
+  min-width: 0;
+}
+
+.md-titre {
+  font-weight: 600;
+  color: var(--texte);
+  margin-top: 4px;
+}
+
+.md-titre-1 {
+  font-size: 17px;
+}
+
+.md-titre-2 {
+  font-size: 15.5px;
+}
+
+.md-titre-3,
+.md-titre-4,
+.md-titre-5,
+.md-titre-6 {
+  font-size: 14.5px;
+}
+
+.md-p {
+  margin: 0;
+}
+
+.md-liste {
+  margin: 0;
+  padding-left: 22px;
+  max-height: none;
+  overflow: visible;
+  display: block;
+}
+
+ul.md-liste {
+  list-style-type: disc;
+}
+
+ol.md-liste {
+  list-style-type: decimal;
+}
+
+.md-liste > li {
+  display: list-item;
+  list-style: inherit;
+  padding: 0;
+  margin: 4px 0;
+  border: 0;
+  border-radius: 0;
+  cursor: default;
+}
+
+.md-code-ligne {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  background: var(--fond);
+  border: 1px solid var(--trait);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.md-code-ligne.md-code-chemin {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.md-code-bloc {
+  background: var(--fond);
+  border: 1px solid var(--trait);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.vue-plan-etude .md-code-bloc {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow-x: visible;
+}
+
+.md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.md-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.md-table th,
+.md-table td {
+  text-align: left;
+  padding: 6px 10px;
+  border: 1px solid var(--trait);
+  vertical-align: top;
+  word-break: normal;
+  overflow-wrap: normal;
+  hyphens: none;
+  max-width: 28ch;
+}
+
+.md-table .md-code-ligne.md-code-chemin,
+.md-table .source-bouton {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.md-table th {
+  background: var(--fond);
+  font-weight: 600;
+}
+
+.source-bouton {
+  display: inline;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-doux);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--texte);
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.source-bouton:hover {
+  color: var(--accent);
+}
+
+/* ── vues document (source, plan d'étude, rapport) ─── */
+.vue-document {
+  display: grid;
+  gap: 12px;
+  max-height: 62vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.vue-document.vue-plan-etude {
+  display: flex;
+  flex-direction: column;
+  max-height: 66vh;
+  overflow: hidden;
+  padding-right: 0;
+}
+
+.vue-plan-corps {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 6px;
+}
+
+.vue-document-indice {
+  font-size: 12.5px;
+  color: var(--faible);
+}
+
+.source-code {
+  background: var(--fond);
+  border: 1px solid var(--trait);
+  border-radius: 6px;
+  padding: 8px 0;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 50vh;
+  overflow: auto;
+}
+
+.source-ligne {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  gap: 10px;
+  padding: 0 12px;
+}
+
+.source-ligne-cible {
+  background: var(--accent-doux);
+}
+
+.source-num {
+  color: var(--faible);
+  text-align: right;
+  user-select: none;
+}
+
+.source-texte {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.vue-document-meta {
+  font-size: 12.5px;
+  color: var(--faible);
+}
+
+.vue-document-statut {
+  font-size: 13px;
+  color: var(--accent);
+}
+
+.vue-document-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--trait);
+}
+
+.vue-document-correction {
+  padding-top: 6px;
+}
+
+@media (max-width: 800px) {
+  body.assistant-ouvert .cadre {
+    padding-right: 0;
+  }
+
+  .panneau-assistant {
+    inset: 0;
+    width: 100%;
+    border-left: 0;
+    z-index: 60;
+  }
 }
 
 /* ── composition verticale (téléphone) ─────────────── */

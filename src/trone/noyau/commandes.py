@@ -2,103 +2,49 @@
 
 from __future__ import annotations
 
-import importlib
 import re
 import sys
-import threading
 import tomllib
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 from .config import Config
+from .confinement import (
+    chemin_confine as _chemin_confine,
+    importer_module_confine,
+    paquet_disponible,
+    purger_paquet,
+    trouver_racine_import,
+)
 from .erreurs import ErreurTrone
 
 VERSION_API_ATELIER = 1
 
 _RE_IDENT_STRICT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_LOCK_IMPORT_ATELIER = threading.Lock()
+_RE_CONVERSATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 TITRE_MAX = 200
 TEXTE_MAX = 10000
+QUESTION_MAX = 4000
 REMARQUE_MAX = 5000
 MOTIF_MAX = 1000
 CLE_IDEMPOTENCE_MAX = 256
 
 
-def _chemin_confine(chemin: Path, racine: Path, *, est_dossier: bool = False) -> bool:
-    """Vérifie que `chemin` existe et reste sous `racine` après résolution des liens symboliques."""
-    try:
-        if est_dossier:
-            if not chemin.is_dir():
-                return False
-        else:
-            if not chemin.is_file():
-                return False
-        resolu = chemin.resolve()
-    except OSError:
-        return False
-    return resolu.is_relative_to(racine)
-
-
-def _module_est_confine(mod: Any, racine_src: Path) -> bool:
-    """Vérifie que `__file__` d'un module chargé existe et reste sous `racine_src`."""
-    fichier = getattr(mod, "__file__", None)
-    if not isinstance(fichier, str) or not fichier:
-        return False
-    try:
-        chemin_resolu = Path(fichier).resolve()
-    except OSError:
-        return False
-    return chemin_resolu.is_relative_to(racine_src)
-
-
-# Modules `atelier*` chargés par l'adaptateur lui-même : seule une entrée de `sys.modules` qui est
-# exactement l'un de ces objets peut être réutilisée (un `__file__` se forge, une identité non).
-_MODULES_CHARGES: dict[str, ModuleType] = {}
-
-
-def _est_atelier(nom: str) -> bool:
-    return nom == "atelier" or nom.startswith("atelier.")
-
-
 def _purger_modules_atelier() -> None:
-    """Supprime toutes les entrées `atelier` et `atelier.*` de `sys.modules` et du registre."""
-    for nom in [k for k in list(sys.modules) if _est_atelier(k)]:
-        sys.modules.pop(nom, None)
-    _MODULES_CHARGES.clear()
+    """Supprime toutes les entrées `atelier` et `atelier.*` de `sys.modules` et de son registre."""
+    purger_paquet("atelier")
 
 
 def _trouver_racine_import(atelier_dir: Path) -> Path | None:
     """Repère la racine Python contenant un vrai paquet `atelier` confiné sous `atelier_dir`."""
-    try:
-        if not atelier_dir.is_dir():
-            return None
-        racine_config = atelier_dir.resolve()
-    except OSError:
-        return None
-
-    for candidat in (atelier_dir, atelier_dir / "src"):
-        if not _chemin_confine(candidat, racine_config, est_dossier=True):
-            continue
-        try:
-            racine_src = candidat.resolve()
-        except OSError:
-            continue
-        pkg_dir = candidat / "atelier"
-        if not _chemin_confine(pkg_dir, racine_src, est_dossier=True):
-            continue
-        if (
-            _chemin_confine(pkg_dir / "__init__.py", racine_src)
-            and _chemin_confine(pkg_dir / "interface.py", racine_src)
-        ):
-            return racine_src
-    return None
+    return trouver_racine_import(atelier_dir, "atelier")
 
 
 def atelier_disponible(cfg: Config) -> bool:
     """Retourne True si le paquet `atelier.interface` confiné est présent dans `cfg.atelier`."""
-    return _trouver_racine_import(cfg.atelier) is not None
+    return paquet_disponible(cfg.atelier, "atelier")
 
 
 def _importer_atelier_module(cfg: Config, nom_module: str) -> ModuleType:
@@ -108,80 +54,12 @@ def _importer_atelier_module(cfg: Config, nom_module: str) -> ModuleType:
             "ATELIER_INDISPONIBLE",
             f"Nom de module Atelier non autorisé : {nom_module!r}.",
         )
-
-    racine_src = _trouver_racine_import(cfg.atelier)
-    if racine_src is None:
-        raise ErreurTrone(
-            "ATELIER_INDISPONIBLE",
-            f"Le paquet Atelier est introuvable dans {cfg.atelier}.",
-        )
-
-    if nom_module == "atelier.config" and not _chemin_confine(
-        racine_src / "atelier" / "config.py", racine_src
-    ):
-        raise ErreurTrone(
-            "ATELIER_INDISPONIBLE",
-            f"Le module atelier.config est introuvable ou hors de {racine_src}.",
-        )
-
-    racine_str = str(racine_src)
-    with _LOCK_IMPORT_ATELIER:
-        # Refuser tout module atelier / atelier.* déjà présent dans sys.modules depuis un autre chemin
-        for nom in list(sys.modules):
-            if _est_atelier(nom):
-                mod_existant = sys.modules.get(nom)
-                if mod_existant is not _MODULES_CHARGES.get(nom) or not _module_est_confine(
-                    mod_existant, racine_src
-                ):
-                    raise ErreurTrone(
-                        "ATELIER_INDISPONIBLE",
-                        f"Module {nom!r} présent dans sys.modules sans avoir été chargé par le Trône.",
-                    )
-
-        # Placer toujours racine_str en position 0 de sys.path (en la retirant d'ailleurs)
-        sauvegarde_path = list(sys.path)
-        try:
-            sys.path[:] = [racine_str, *(p for p in sauvegarde_path if p != racine_str)]
-            importlib.invalidate_caches()
-            mod = importlib.import_module(nom_module)
-        except Exception as exc:
-            # Purge d'éventuelles entrées atelier.* partiellement chargées hors racine
-            for nom in list(sys.modules):
-                if (nom == "atelier" or nom.startswith("atelier.")) and not _module_est_confine(
-                    sys.modules.get(nom), racine_src
-                ):
-                    sys.modules.pop(nom, None)
-            raise ErreurTrone(
-                "ATELIER_INDISPONIBLE",
-                f"Impossible de charger {nom_module} depuis {racine_src} : {exc}",
-            ) from exc
-        finally:
-            sys.path[:] = sauvegarde_path
-
-        # Contrôle post-import : atelier, atelier.interface, atelier.config et tout atelier.* doivent être sous racine_src
-        a_verifier = {
-            nom
-            for nom in list(sys.modules)
-            if nom == "atelier" or nom.startswith("atelier.")
-        }
-        for cle_critique in ("atelier", "atelier.interface", "atelier.config"):
-            if cle_critique in sys.modules:
-                a_verifier.add(cle_critique)
-
-        if not _module_est_confine(mod, racine_src) or any(
-            not _module_est_confine(sys.modules.get(nom), racine_src)
-            for nom in a_verifier
-        ):
-            _purger_modules_atelier()
-            raise ErreurTrone(
-                "ATELIER_INDISPONIBLE",
-                f"Le module {nom_module} chargé ne reste pas confiné sous {racine_src}.",
-            )
-        for nom in a_verifier:
-            module_charge = sys.modules.get(nom)
-            if module_charge is not None:
-                _MODULES_CHARGES[nom] = module_charge
-        return mod
+    return importer_module_confine(
+        cfg.atelier,
+        "atelier",
+        nom_module,
+        code_erreur="ATELIER_INDISPONIBLE",
+    )
 
 
 def _cfg_atelier(cfg: Config) -> Path | None:
@@ -195,6 +73,37 @@ def _valider_ident_strict(valeur: Any, libelle: str) -> str:
     if not isinstance(valeur, str) or not _RE_IDENT_STRICT.fullmatch(valeur) or ".." in valeur:
         raise ErreurTrone("PARAMETRE_INVALIDE", f"{libelle} invalide : {valeur!r}")
     return valeur
+
+
+def _valider_conversation_id(valeur: Any) -> str | None:
+    if valeur is None:
+        return None
+    if not isinstance(valeur, str) or not _RE_CONVERSATION_ID.fullmatch(valeur):
+        raise ErreurTrone(
+            "PARAMETRE_INVALIDE",
+            f"Identifiant de conversation invalide : {valeur!r}",
+        )
+    return valeur
+
+
+def _valider_cible_analyse(cible: Any) -> dict[str, Any]:
+    if not isinstance(cible, dict) or not cible:
+        raise ErreurTrone(
+            "PARAMETRE_INVALIDE",
+            "La cible d'analyse doit être un dictionnaire non vide.",
+        )
+    return dict(cible)
+
+
+def _valider_agents_analyse(agents: Any) -> list[str] | None:
+    if agents is None:
+        return None
+    if not isinstance(agents, list) or not agents or any(not isinstance(a, str) or not a.strip() for a in agents):
+        raise ErreurTrone(
+            "PARAMETRE_INVALIDE",
+            "Le paramètre 'agents' doit être une liste non vide de noms d'agents.",
+        )
+    return [a.strip() for a in agents]
 
 
 def _valider_revision(revision: Any) -> int | None:
@@ -427,6 +336,7 @@ def commander(
     texte: str | None = None,
     idee: str | None = None,
     rapide: bool = False,
+    conversation_id: str | None = None,
     cle_idempotence: str | None = None,
     lancer_travailleur: bool = True,
 ) -> dict[str, Any]:
@@ -442,22 +352,175 @@ def commander(
         )
     if not isinstance(rapide, bool):
         raise ErreurTrone("PARAMETRE_INVALIDE", "Le paramètre 'rapide' doit être un booléen.")
+    conv_ok = _valider_conversation_id(conversation_id)
     cle_ok = _valider_cle_idempotence(cle_idempotence)
+
+    kwargs_appel: dict[str, Any] = {
+        "texte": texte_ok,
+        "idee": idee_ok,
+        "rapide": rapide,
+        "cle_idempotence": cle_ok,
+        "lancer_travailleur": lancer_travailleur,
+    }
+    if conv_ok is not None:
+        kwargs_appel["conversation_id"] = conv_ok
 
     donnees = _appeler_interface(
         cfg,
         "commander",
         depot_ok,
         titre_ok,
-        texte=texte_ok,
-        idee=idee_ok,
-        rapide=rapide,
-        cle_idempotence=cle_ok,
-        lancer_travailleur=lancer_travailleur,
+        **kwargs_appel,
     )
     if not isinstance(donnees, dict):
         raise ErreurTrone("ERREUR_ATELIER", "Réponse invalide lors de la création de commande.")
     return dict(donnees)
+
+
+def commander_analyse(
+    cfg: Config,
+    question: str,
+    cible: dict[str, Any],
+    agents: list[str] | None = None,
+    conversation_id: str | None = None,
+    cle_idempotence: str | None = None,
+    *,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Lance une analyse croisée auprès de l'Atelier."""
+    question_ok = _valider_texte_obligatoire(question, "La question", max_len=QUESTION_MAX)
+    cible_ok = _valider_cible_analyse(cible)
+    agents_ok = _valider_agents_analyse(agents)
+    conv_ok = _valider_conversation_id(conversation_id)
+    cle_ok = _valider_cle_idempotence(cle_idempotence)
+
+    donnees = _appeler_interface(
+        cfg,
+        "commander_analyse",
+        question_ok,
+        cible_ok,
+        agents=agents_ok,
+        conversation_id=conv_ok,
+        cle_idempotence=cle_ok,
+        lancer_travailleur=lancer_travailleur,
+    )
+    if not isinstance(donnees, dict):
+        raise ErreurTrone("ERREUR_ATELIER", "Réponse invalide lors de la création de l'analyse.")
+    return dict(donnees)
+
+
+def commander_etude(
+    cfg: Config,
+    question: str,
+    depot: str,
+    conversation_id: str | None = None,
+    cle_idempotence: str | None = None,
+    *,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Lance une étude auprès de l'Atelier (rédaction du plan d'étude)."""
+    question_ok = _valider_texte_obligatoire(question, "La question", max_len=QUESTION_MAX)
+    depot_ok = _valider_ident_strict(depot, "Dépôt")
+    conv_ok = _valider_conversation_id(conversation_id)
+    cle_ok = _valider_cle_idempotence(cle_idempotence)
+
+    donnees = _appeler_interface(
+        cfg,
+        "commander_etude",
+        question_ok,
+        depot_ok,
+        conversation_id=conv_ok,
+        cle_idempotence=cle_ok,
+        lancer_travailleur=lancer_travailleur,
+    )
+    if not isinstance(donnees, dict):
+        raise ErreurTrone("ERREUR_ATELIER", "Réponse invalide lors de la création de l'étude.")
+    return dict(donnees)
+
+
+def valider_plan_etude(
+    cfg: Config,
+    commande_id: str,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+    *,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Valide le plan d'étude proposé (lance fabrication ou exécution)."""
+    cid = _valider_ident_strict(commande_id, "Identifiant de commande")
+    rev = _valider_revision(revision)
+    cle = _valider_cle_idempotence(cle_idempotence)
+    donnees = _appeler_interface(
+        cfg,
+        "valider_plan_etude",
+        cid,
+        revision=rev,
+        cle_idempotence=cle,
+        lancer_travailleur=lancer_travailleur,
+    )
+    return dict(donnees) if isinstance(donnees, dict) else {"id": cid}
+
+
+def corriger_plan_etude(
+    cfg: Config,
+    commande_id: str,
+    remarque: str,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+    *,
+    lancer_travailleur: bool = True,
+) -> dict[str, Any]:
+    """Demande une correction du plan d'étude avec une remarque."""
+    cid = _valider_ident_strict(commande_id, "Identifiant de commande")
+    rem = _valider_texte_obligatoire(remarque, "La remarque", max_len=REMARQUE_MAX)
+    rev = _valider_revision(revision)
+    cle = _valider_cle_idempotence(cle_idempotence)
+    donnees = _appeler_interface(
+        cfg,
+        "corriger_plan_etude",
+        cid,
+        rem,
+        revision=rev,
+        cle_idempotence=cle,
+        lancer_travailleur=lancer_travailleur,
+    )
+    return dict(donnees) if isinstance(donnees, dict) else {"id": cid}
+
+
+def rapport(cfg: Config, commande_id: str) -> dict[str, Any]:
+    """Retourne le rapport brut (`markdown` et `json`) d'une analyse ou d'une étude."""
+    cid = _valider_ident_strict(commande_id, "Identifiant de commande")
+    donnees = _appeler_interface(cfg, "rapport", cid)
+    if (
+        not isinstance(donnees, dict)
+        or not isinstance(donnees.get("markdown"), str)
+        or not isinstance(donnees.get("json"), dict)
+    ):
+        raise ErreurTrone(
+            "ERREUR_ATELIER",
+            "atelier.interface.rapport n'a pas renvoyé un rapport valide (markdown et json).",
+        )
+    return {"markdown": donnees["markdown"], "json": dict(donnees["json"])}
+
+
+def classer(
+    cfg: Config,
+    commande_id: str,
+    revision: int | None = None,
+    cle_idempotence: str | None = None,
+) -> dict[str, Any]:
+    """Classe une analyse ou une étude dont le rapport est prêt (idempotent)."""
+    cid = _valider_ident_strict(commande_id, "Identifiant de commande")
+    rev = _valider_revision(revision)
+    cle = _valider_cle_idempotence(cle_idempotence)
+    donnees = _appeler_interface(
+        cfg,
+        "classer",
+        cid,
+        revision=rev,
+        cle_idempotence=cle,
+    )
+    return dict(donnees) if isinstance(donnees, dict) else {"id": cid}
 
 
 def valider_spec(

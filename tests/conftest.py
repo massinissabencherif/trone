@@ -226,14 +226,27 @@ def cle_ed25519(tmp_path: Path) -> tuple[Path, str, str]:
 
 @pytest.fixture(autouse=True)
 def _isoler_sys_modules_atelier() -> Any:
-    """Purge les modules `atelier.*` de `sys.modules` entre chaque test."""
-    for nom in [k for k in list(sys.modules) if k == "atelier" or k.startswith("atelier.")]:
-        sys.modules.pop(nom, None)
+    """Purge les modules `atelier.*` et `assistant.*` de `sys.modules` et des registres entre tests."""
+    def _purger() -> None:
+        mod_conf = sys.modules.get("trone.noyau.confinement")
+        if mod_conf is not None and hasattr(mod_conf, "purger_paquet"):
+            mod_conf.purger_paquet("atelier")
+            mod_conf.purger_paquet("assistant")
+        for nom in [
+            k
+            for k in list(sys.modules)
+            if k == "atelier"
+            or k.startswith("atelier.")
+            or k == "assistant"
+            or k.startswith("assistant.")
+        ]:
+            sys.modules.pop(nom, None)
+
+    _purger()
     try:
         yield
     finally:
-        for nom in [k for k in list(sys.modules) if k == "atelier" or k.startswith("atelier.")]:
-            sys.modules.pop(nom, None)
+        _purger()
 
 
 @pytest.fixture
@@ -262,6 +275,7 @@ def env_trone(tmp_path: Path, cle_ed25519: tuple[Path, str, str]) -> dict[str, A
         depot_banc=depot_banc,
         hub_mcp=hub_mcp,
         atelier=tmp_path / "atelier" / "src",
+        assistant=tmp_path / "assistant" / "src",
         adresse="127.0.0.1",
         port=8766,
         cle_publique=cle_publique,

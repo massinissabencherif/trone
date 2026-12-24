@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from ._outils import FUSEAU_PARIS
 from . import approbations as _approbations
+from . import assistant_moteur as _assistant_moteur
 from . import commandes as _commandes
 from .approbations import Carte
 from .archives import etat_archives, lire_registre_cache
@@ -211,10 +212,21 @@ _ATTENTES_VIDES: frozenset[str] = frozenset(
 )
 
 _ETATS_COMMANDE_TRAVAILLE: frozenset[str] = frozenset(
-    {"spec_en_cours", "plan_en_cours", "en_fabrication", "verification", "integration"}
+    {
+        "spec_en_cours",
+        "plan_en_cours",
+        "en_fabrication",
+        "verification",
+        "integration",
+        "analyse_en_cours",
+        "etude_plan_en_cours",
+        "etude_fabrication",
+        "etude_execution",
+        "rapport_en_cours",
+    }
 )
 _ETATS_COMMANDE_ATTEND: frozenset[str] = frozenset(
-    {"spec_proposee", "en_attente", "livree", "push_en_attente"}
+    {"spec_proposee", "en_attente", "livree", "push_en_attente", "etude_plan_propose"}
 )
 _ETATS_COMMANDE_ERREUR: frozenset[str] = frozenset(
     {"echec", "conflit", "interrompue"}
@@ -233,6 +245,13 @@ _LIBELLES_ETAT_COMMANDE: dict[str, str] = {
     "integration": "en intégration",
     "push_en_attente": "envoi en attente",
     "conflit": "conflit",
+    "analyse_en_cours": "analyse en cours",
+    "etude_plan_en_cours": "plan d'étude en cours",
+    "etude_plan_propose": "plan d'étude à valider",
+    "etude_fabrication": "variantes en fabrication",
+    "etude_execution": "étude en exécution",
+    "rapport_en_cours": "rapport en cours",
+    "rapport_pret": "rapport prêt",
     "interrompue": "interrompue",
     "echec": "en échec",
     "acceptee": "acceptée",
@@ -245,7 +264,26 @@ _PHASE_TRAVAIL_COMMANDE: dict[str, str] = {
     "en_fabrication": "est en fabrication",
     "verification": "est en vérification",
     "integration": "est en intégration",
+    "analyse_en_cours": "est en analyse",
+    "etude_plan_en_cours": "prépare son plan",
+    "etude_fabrication": "fabrique ses variantes",
+    "etude_execution": "tourne dans l'Enclume",
+    "rapport_en_cours": "rédige son rapport",
 }
+
+
+def _est_commande_attend(cmd: dict[str, Any]) -> bool:
+    etat = str(cmd.get("etat") or "").strip()
+    if etat in _ETATS_COMMANDE_ATTEND:
+        return True
+    return etat == "rapport_pret" and not bool(cmd.get("classee", False))
+
+
+def _est_commande_finale_vue(cmd: dict[str, Any]) -> bool:
+    etat = str(cmd.get("etat") or "").strip()
+    if etat in _ETATS_COMMANDE_FINAUX:
+        return True
+    return etat == "rapport_pret" and bool(cmd.get("classee", False))
 
 
 def _est_ident_strict(valeur: Any) -> bool:
@@ -424,40 +462,75 @@ def _tronquer(texte: str, limite: int) -> str:
     return coupe + "…"
 
 
+def _avec_point(texte: str) -> str:
+    """Ajoute un point final seulement si le texte ne se termine pas déjà par une ponctuation terminale."""
+    propre = texte.rstrip()
+    if not propre:
+        return ""
+    if propre[-1] in ".…!?":
+        return propre
+    return propre + "."
+
+
+def _tronquer_titre_en_priorite(texte: str, limite: int) -> str:
+    """Borne `texte` à `limite` en raccourcissant d'abord le titre entre « … » plutôt que la fin de la phrase."""
+    propre = " ".join(texte.split()).strip()
+    if len(propre) <= limite:
+        return propre
+    if "«" in propre and "»" in propre:
+        avant, _, reste = propre.partition("«")
+        corps, sep_f, apres = reste.partition("»")
+        if sep_f:
+            corps = corps.strip()
+            budget_corps = limite - len(avant) - len(apres) - 4  # « + espaces + »
+            if budget_corps >= 4:
+                return f"{avant}« {_tronquer(corps, budget_corps)} »{apres}"
+    return _tronquer(propre, limite)
+
+
 def _segment_borne(texte: str, suite: str, *, limite: int = _SEGMENT_MAX) -> tuple[str, str]:
-    """Garantit len(texte) + len(suite) <= limite sans couper les balises de ponctuation."""
+    """Garantit len(texte) + len(suite) <= limite sans couper la fin de phrase ni créer de double ponctuation."""
     t = " ".join(texte.split()).strip()
     s_prefix = " " if suite.startswith(" ") else ""
     s_core = " ".join(suite.split()).strip()
     s = (s_prefix + s_core) if s_core else ""
+    # Évite toute double ponctuation « …. » ou « .. » dans la suite dès l'entrée
+    if s.endswith("…."):
+        s = s[:-1]
     if len(t) + len(s) <= limite:
         return t, s
 
-    # Réduit d'abord le texte si la suite laisse assez de place
+    # 1. Raccourcit en priorité le titre entre guillemets « … » pour préserver la fin de phrase
     dispo_t = limite - len(s)
-    if dispo_t >= 18:
-        if t.endswith("»") and "«" in t:
-            avant, _, dedans = t.partition("«")
-            corps = dedans[:-1].strip()
-            budget_corps = dispo_t - len(avant) - 4  # « + espaces + »
-            if budget_corps >= 6:
-                t = f"{avant}« {_tronquer(corps, budget_corps)} »"
-            else:
-                t = _tronquer(t, dispo_t)
-        else:
-            t = _tronquer(t, dispo_t)
+    if "«" in t and "»" in t:
+        avant, _, reste = t.partition("«")
+        corps, sep_f, apres = reste.partition("»")
+        if sep_f:
+            corps = corps.strip()
+            budget_corps = dispo_t - len(avant) - len(apres) - 4  # « + espaces + »
+            if budget_corps >= 4:
+                t = f"{avant}« {_tronquer(corps, budget_corps)} »{apres}"
+                if len(t) + len(s) <= limite:
+                    return t, s
+
+    # 2. Sinon réduit le texte si la suite laisse assez de place
+    if dispo_t >= 14:
+        t = _tronquer(t, dispo_t)
+        if t.endswith("…") and s == ".":
+            s = ""
         if len(t) + len(s) <= limite:
             return t, s
 
-    # Sinon réduit la suite pour garantir la borne dure
+    # 3. Dernier recours : réduit la suite sans jamais produire « …. »
     dispo_s = max(0, limite - len(t))
     if dispo_s == 0:
         return _tronquer(t, limite), ""
-    point_final = "." if s.endswith(".") else ""
-    if point_final and dispo_s >= 3:
-        s = _tronquer(s[:-1], dispo_s - 1) + point_final
-    else:
-        s = _tronquer(s, dispo_s)
+    s_sans_point = s_core.rstrip(".")
+    budget_core = max(1, dispo_s - len(s_prefix))
+    s_reduit = _tronquer(s_sans_point, budget_core)
+    s = s_prefix + s_reduit
+    if len(t) + len(s) > limite:
+        s = _tronquer(s.strip(), dispo_s)
     return t, s
 
 
@@ -1572,11 +1645,11 @@ def _rang_tri_commande(cmd: dict[str, Any]) -> tuple[int, str]:
     etat = str(cmd.get("etat") or "").strip()
     if etat in _ETATS_COMMANDE_ERREUR:
         prio = 0
-    elif etat in _ETATS_COMMANDE_ATTEND:
+    elif _est_commande_attend(cmd):
         prio = 1
     elif etat in _ETATS_COMMANDE_TRAVAILLE:
         prio = 2
-    elif etat not in _ETATS_COMMANDE_FINAUX:
+    elif not _est_commande_finale_vue(cmd):
         prio = 3
     else:
         prio = 4
@@ -1591,6 +1664,9 @@ def _item_commande(cmd: dict[str, Any]) -> dict[str, Any]:
     titre = _titre_commande(cmd)
     depot = str(cmd.get("depot") or "").strip()
     etat = str(cmd.get("etat") or "").strip()
+    nature = str(cmd.get("nature") or "modification").strip()
+    classee = bool(cmd.get("classee", False))
+    conversation_id = cmd.get("conversation_id")
     voie = str(cmd.get("voie") or "normale").strip()
     rev = cmd.get("revision")
     rev_int = rev if isinstance(rev, int) and not isinstance(rev, bool) else None
@@ -1602,10 +1678,17 @@ def _item_commande(cmd: dict[str, Any]) -> dict[str, Any]:
     prochaine = cmd.get("prochaine_action_massi")
 
     morceaux: list[str] = []
+    if nature == "analyse":
+        morceaux.append("analyse")
+    elif nature == "etude":
+        morceaux.append("étude")
     if depot:
         morceaux.append(depot)
-    morceaux.append(_LIBELLES_ETAT_COMMANDE.get(etat, etat))
-    if voie == "rapide":
+    if etat == "rapport_pret" and classee:
+        morceaux.append("rapport classé")
+    else:
+        morceaux.append(_LIBELLES_ETAT_COMMANDE.get(etat, etat))
+    if voie == "rapide" and nature == "modification":
         morceaux.append("voie rapide")
     if etat in _ETATS_COMMANDE_ERREUR:
         morceaux.append(_raison_courte_commande(cmd))
@@ -1637,6 +1720,20 @@ def _item_commande(cmd: dict[str, Any]) -> dict[str, Any]:
             "fort": False,
             "action": "voir_livraison",
             "url": f"/api/commandes/{cid}",
+            "titre_commande": titre,
+        }
+        geste_voir_plan_etude = {
+            "libelle": "Voir le plan d'étude",
+            "fort": False,
+            "action": "voir_plan_etude",
+            "url": f"/api/commandes/{cid}",
+            "titre_commande": titre,
+        }
+        geste_lire_rapport = {
+            "libelle": "Lire le rapport",
+            "fort": False,
+            "action": "lire_rapport",
+            "url": f"/api/commandes/{cid}/rapport",
             "titre_commande": titre,
         }
         geste_abandonner = {
@@ -1672,6 +1769,42 @@ def _item_commande(cmd: dict[str, Any]) -> dict[str, Any]:
                     geste_abandonner,
                 ]
             )
+        elif etat == "etude_plan_propose":
+            gestes.extend(
+                [
+                    {
+                        "libelle": "Valider le plan d'étude",
+                        "fort": False,
+                        "action": "valider_plan_etude",
+                        "url": f"/api/commandes/{cid}/valider-plan-etude",
+                        "payload": _payload("valider_plan_etude"),
+                        "confirmer": f"Valider le plan de l'étude « {titre} » ?",
+                    },
+                    geste_voir_plan_etude,
+                    {
+                        "libelle": "Corriger le plan",
+                        "fort": False,
+                        "action": "corriger_plan_etude",
+                        "url": f"/api/commandes/{cid}/corriger-plan-etude",
+                        "payload": _payload("corriger_plan_etude"),
+                        "demander_remarque": True,
+                        "titre_commande": titre,
+                    },
+                    geste_abandonner,
+                ]
+            )
+        elif etat == "rapport_pret":
+            gestes.append(geste_lire_rapport)
+            if not classee:
+                gestes.append(
+                    {
+                        "libelle": "Classer",
+                        "fort": False,
+                        "action": "classer",
+                        "url": f"/api/commandes/{cid}/classer",
+                        "payload": _payload("classer"),
+                    }
+                )
         elif etat == "livree":
             gestes.extend(
                 [
@@ -1712,6 +1845,11 @@ def _item_commande(cmd: dict[str, Any]) -> dict[str, Any]:
                 ]
             )
         elif etat in {"echec", "conflit", "push_en_attente"}:
+            geste_doc = (
+                geste_voir_plan_etude
+                if nature == "etude"
+                else (geste_voir_livraison if etat in {"conflit", "push_en_attente"} else geste_voir_spec)
+            )
             gestes.extend(
                 [
                     {
@@ -1721,7 +1859,7 @@ def _item_commande(cmd: dict[str, Any]) -> dict[str, Any]:
                         "url": f"/api/commandes/{cid}/reessayer",
                         "payload": _payload("reessayer"),
                     },
-                    geste_voir_livraison if etat in {"conflit", "push_en_attente"} else geste_voir_spec,
+                    geste_doc,
                     geste_abandonner,
                 ]
             )
@@ -1735,18 +1873,24 @@ def _item_commande(cmd: dict[str, Any]) -> dict[str, Any]:
                         "url": f"/api/commandes/{cid}/reprendre",
                         "payload": _payload("reprendre"),
                     },
-                    geste_voir_spec,
+                    geste_voir_plan_etude if nature == "etude" else geste_voir_spec,
                     geste_abandonner,
                 ]
             )
         elif etat in _ETATS_COMMANDE_TRAVAILLE:
-            gestes.append(geste_voir_spec)
-            if etat != "integration" and (not actions_possibles or "abandonner" in actions_possibles):
+            if nature == "etude":
+                if etat != "etude_plan_en_cours":
+                    gestes.append(geste_voir_plan_etude)
+            elif nature == "modification":
+                gestes.append(geste_voir_spec)
+            if etat not in {"integration", "rapport_en_cours"} and (
+                not actions_possibles or "abandonner" in actions_possibles
+            ):
                 gestes.append(geste_abandonner)
         elif etat == "acceptee":
             gestes.append(geste_voir_livraison)
         elif etat == "abandonnee":
-            gestes.append(geste_voir_spec)
+            gestes.append(geste_voir_plan_etude if nature == "etude" else geste_voir_spec)
 
     return {
         "id": cid,
@@ -1756,8 +1900,11 @@ def _item_commande(cmd: dict[str, Any]) -> dict[str, Any]:
         "gestes": gestes,
         "meta": {
             "type": "commande",
+            "nature": nature,
             "depot": depot,
             "etat": etat,
+            "classee": classee,
+            "conversation_id": conversation_id,
             "voie": voie,
             "revision": rev_int,
             "prochaine_action_massi": prochaine,
@@ -1838,7 +1985,7 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
     elif d.atelier_disponible:
         cmds = d.commandes_atelier
         at_trav = sum(1 for c in cmds if str(c.get("etat") or "") in _ETATS_COMMANDE_TRAVAILLE)
-        at_att = sum(1 for c in cmds if str(c.get("etat") or "") in _ETATS_COMMANDE_ATTEND)
+        at_att = sum(1 for c in cmds if _est_commande_attend(c))
         at_err = sum(1 for c in cmds if str(c.get("etat") or "") in _ETATS_COMMANDE_ERREUR)
         at_etat = _etat_composite(disponible=True, erreur=at_err, attend=at_att, travaille=at_trav)
 
@@ -1846,11 +1993,21 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
             at_ligne = f"{at_err} {_accord(at_err, 'commande')} {_accord(at_err, 'bloquée')}"
         elif at_att > 0:
             n_spec = sum(1 for c in cmds if str(c.get("etat") or "") == "spec_proposee")
+            n_plan_et = sum(1 for c in cmds if str(c.get("etat") or "") == "etude_plan_propose")
+            n_rap = sum(
+                1
+                for c in cmds
+                if str(c.get("etat") or "") == "rapport_pret" and not bool(c.get("classee", False))
+            )
             n_livr = sum(1 for c in cmds if str(c.get("etat") or "") == "livree")
             n_push = sum(1 for c in cmds if str(c.get("etat") or "") == "push_en_attente")
             n_en_att = sum(1 for c in cmds if str(c.get("etat") or "") == "en_attente")
             if n_spec == at_att:
                 at_ligne = f"{n_spec} {_accord(n_spec, 'spec')} à valider"
+            elif n_plan_et == at_att:
+                at_ligne = f"{n_plan_et} {_accord(n_plan_et, 'plan')} d'étude à valider"
+            elif n_rap == at_att:
+                at_ligne = f"{n_rap} {_accord(n_rap, 'rapport')} {_accord(n_rap, 'prêt')}"
             elif n_livr == at_att:
                 at_ligne = f"{n_livr} {_accord(n_livr, 'livraison')} à accepter"
             elif n_push == at_att:
@@ -1864,9 +2021,14 @@ def _construire_stations(d: _DonneesVue) -> dict[str, dict[str, Any]]:
         else:
             at_ligne = "Prêt : aucune commande."
 
-        cmds_actives = [c for c in cmds if str(c.get("etat") or "") not in _ETATS_COMMANDE_FINAUX]
+        cmds_actives = [c for c in cmds if not _est_commande_finale_vue(c)]
         cmds_actives.sort(key=_rang_tri_commande)
-        cmds_acceptees = [c for c in cmds if str(c.get("etat") or "") == "acceptee"]
+        cmds_acceptees = [
+            c
+            for c in cmds
+            if str(c.get("etat") or "") == "acceptee"
+            or (str(c.get("etat") or "") == "rapport_pret" and bool(c.get("classee", False)))
+        ]
         cmds_acceptees.sort(key=_rang_tri_commande, reverse=True)
         for cmd in cmds_actives:
             at_items.append(_item_commande(cmd))
@@ -2474,10 +2636,12 @@ def _construire_flux(d: _DonneesVue) -> list[list[str]]:
     # Commandes Atelier activement en cours
     for cmd in d.commandes_atelier:
         etat_c = str(cmd.get("etat") or "")
-        if etat_c == "en_fabrication":
+        if etat_c in {"en_fabrication", "analyse_en_cours", "etude_fabrication"}:
             _ajouter("atelier", "marteau")
         elif etat_c == "verification":
             _ajouter("marteau", "enclume")
+        elif etat_c == "etude_execution":
+            _ajouter("atelier", "enclume")
         elif etat_c == "integration":
             _ajouter("atelier", "archives")
 
@@ -2505,7 +2669,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
         chaine = list(dict.fromkeys(lies if lies else [station]))
         if station not in chaine:
             chaine.append(station)
-        ensuite_propre = _tronquer(resume_ensuite or t_borne, 58)
+        ensuite_propre = _tronquer_titre_en_priorite(resume_ensuite or t_borne, 58)
         candidats.append(
             (
                 _PRIORITE_ARBITRE[type_seg],
@@ -2541,12 +2705,21 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
     if cmds_bloquees:
         if len(cmds_bloquees) == 1:
             c0 = cmds_bloquees[0]
-            titre_b = _tronquer(_titre_commande(c0), 26)
+            nature_b = str(c0.get("nature") or "modification").strip()
             raison_b = _raison_courte_commande(c0)
+            if nature_b == "analyse":
+                titre_b = _tronquer(_titre_commande(c0), 22)
+                texte_b = f"L'analyse « {titre_b} » est bloquée"
+            elif nature_b == "etude":
+                titre_b = _tronquer(_titre_commande(c0), 24)
+                texte_b = f"L'étude « {titre_b} » est bloquée"
+            else:
+                titre_b = _tronquer(_titre_commande(c0), 26)
+                texte_b = f"« {titre_b} » est bloquée"
             _ajouter_seg(
                 "blocage",
-                texte=f"« {titre_b} » est bloquée",
-                suite=f" : {raison_b}.",
+                texte=texte_b,
+                suite=_avec_point(f" : {raison_b}"),
                 station="atelier",
                 lies=["atelier"],
                 resume_ensuite=f"« {titre_b} » bloquée : {raison_b}",
@@ -2683,6 +2856,14 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
     # ── 2. DÉCISIONS POUR MASSI (Règle 3 : Atelier, Banc, Archives, attentes.md ; jamais délégations terminées)
     cmds_livrees = [c for c in d.commandes_atelier if str(c.get("etat") or "") == "livree"]
     cmds_spec = [c for c in d.commandes_atelier if str(c.get("etat") or "") == "spec_proposee"]
+    cmds_plan_etude = [
+        c for c in d.commandes_atelier if str(c.get("etat") or "") == "etude_plan_propose"
+    ]
+    cmds_rapports = [
+        c
+        for c in d.commandes_atelier
+        if str(c.get("etat") or "") == "rapport_pret" and not bool(c.get("classee", False))
+    ]
     cmds_en_attente = [c for c in d.commandes_atelier if str(c.get("etat") or "") == "en_attente"]
     cmds_push = [c for c in d.commandes_atelier if str(c.get("etat") or "") == "push_en_attente"]
 
@@ -2732,6 +2913,69 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
                 lies=["atelier"],
                 resume_ensuite=f"{n_s} specs à valider dans l'Atelier",
                 cle="atelier:decision:spec",
+            )
+
+    if cmds_plan_etude:
+        if len(cmds_plan_etude) == 1:
+            titre_pe = _tronquer(_titre_commande(cmds_plan_etude[0]), 28)
+            _ajouter_seg(
+                "decision",
+                texte=f"Le plan de l'étude « {titre_pe} »",
+                suite=" attend ta validation.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"plan de l'étude « {titre_pe} » à valider",
+                cle="atelier:decision:plan_etude",
+            )
+        else:
+            n_pe = len(cmds_plan_etude)
+            _ajouter_seg(
+                "decision",
+                texte=f"{_nombre_fr(n_pe, feminin=False)} plans d'étude",
+                suite=" attendent ta validation dans l'Atelier.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"{n_pe} plans d'étude à valider dans l'Atelier",
+                cle="atelier:decision:plan_etude",
+            )
+
+    if cmds_rapports:
+        if len(cmds_rapports) == 1:
+            c_rap = cmds_rapports[0]
+            nat_rap = str(c_rap.get("nature") or "modification").strip()
+            titre_r = _tronquer(_titre_commande(c_rap), 32)
+            if nat_rap == "analyse":
+                prefixe_r = "Le rapport de l'analyse "
+            elif nat_rap == "etude":
+                prefixe_r = "Le rapport de l'étude "
+            else:
+                prefixe_r = "Le rapport de "
+            _ajouter_seg(
+                "decision",
+                texte=f"{prefixe_r}« {titre_r} »",
+                suite=" est prêt.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"rapport « {titre_r} » prêt dans l'Atelier",
+                cle="atelier:decision:rapport",
+            )
+        else:
+            n_r = len(cmds_rapports)
+            natures_r = {str(c.get("nature") or "modification").strip() for c in cmds_rapports}
+            if natures_r == {"analyse"}:
+                lib_r = "rapports d'analyse"
+            elif natures_r == {"etude"}:
+                lib_r = "rapports d'étude"
+            else:
+                lib_r = "rapports"
+            _ajouter_seg(
+                "decision",
+                texte=f"{_nombre_fr(n_r, feminin=False)} {lib_r}",
+                suite=" sont prêts dans l'Atelier.",
+                station="atelier",
+                lies=["atelier"],
+                resume_ensuite=f"{n_r} {lib_r} prêts dans l'Atelier",
+                cle="atelier:decision:rapport",
             )
 
     if cmds_en_attente:
@@ -2920,19 +3164,40 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
             ct = cmds_travail[0]
             titre_ct = _tronquer(_titre_commande(ct), 26)
             etat_ct = str(ct.get("etat") or "")
+            nature_ct = str(ct.get("nature") or "modification").strip()
             phase_ct = _PHASE_TRAVAIL_COMMANDE.get(etat_ct, "est en cours")
             lies_ct = ["atelier"]
-            if etat_ct == "en_fabrication":
+            if etat_ct in {"en_fabrication", "analyse_en_cours", "etude_fabrication"}:
                 lies_ct.append("marteau")
-            elif etat_ct == "verification":
+            elif etat_ct in {"verification", "etude_execution"}:
                 lies_ct.append("enclume")
+            if nature_ct == "analyse":
+                texte_ct = (
+                    f"Le rapport de l'analyse « {titre_ct} »"
+                    if etat_ct == "rapport_en_cours"
+                    else f"L'analyse « {titre_ct} »"
+                )
+                suite_ct = " est en cours." if etat_ct == "rapport_en_cours" else " tourne dans l'Atelier."
+            elif nature_ct == "etude":
+                if etat_ct == "etude_plan_en_cours":
+                    texte_ct = f"Le plan de l'étude « {titre_ct} »"
+                    suite_ct = " est en préparation."
+                elif etat_ct == "rapport_en_cours":
+                    texte_ct = f"Le rapport de l'étude « {titre_ct} »"
+                    suite_ct = " est en cours."
+                else:
+                    texte_ct = f"L'étude « {titre_ct} »"
+                    suite_ct = f" {phase_ct}."
+            else:
+                texte_ct = f"« {titre_ct} » {phase_ct}"
+                suite_ct = " dans l'Atelier."
             resume_ct = f"« {titre_ct} » {phase_ct}"
             travail_candidats_resume.append(resume_ct)
             if a_blocage_ou_decision:
                 _ajouter_seg(
                     "travail",
-                    texte=f"« {titre_ct} » {phase_ct}",
-                    suite=" dans l'Atelier.",
+                    texte=texte_ct,
+                    suite=suite_ct,
                     station="atelier",
                     lies=lies_ct,
                     resume_ensuite=resume_ct,
@@ -3040,9 +3305,15 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
         # Jour calme : « Rien ne t'attend. … » (Règle 5)
         if cmds_travail:
             n_ct = len(cmds_travail)
+            if n_ct == 1 and str(cmds_travail[0].get("nature") or "") == "analyse":
+                suite_calme_at = " L'Atelier mène une analyse en cours."
+            elif n_ct == 1 and str(cmds_travail[0].get("nature") or "") == "etude":
+                suite_calme_at = " L'Atelier mène une étude en cours."
+            else:
+                suite_calme_at = f" L'Atelier travaille : {n_ct} {_accord(n_ct, 'commande')} en cours."
             t_calme, s_calme = _segment_borne(
                 "Rien ne t'attend.",
-                f" L'Atelier travaille : {n_ct} {_accord(n_ct, 'commande')} en cours.",
+                suite_calme_at,
             )
             segments = [
                 {
@@ -3154,7 +3425,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
     for item_e in debordement_ensuite:
         if len(morceaux_ensuite) >= _ENSUITE_MAX:
             break
-        propre_e = _tronquer(item_e, 58)
+        propre_e = _tronquer_titre_en_priorite(item_e, 58)
         if propre_e and propre_e not in morceaux_ensuite:
             morceaux_ensuite.append(propre_e)
 
@@ -3172,7 +3443,7 @@ def _construire_arbitre(d: _DonneesVue) -> dict[str, Any]:
 
     morceaux_ensuite = morceaux_ensuite[:_ENSUITE_MAX]
     if morceaux_ensuite:
-        ensuite = "Ensuite : " + ", ".join(morceaux_ensuite) + "."
+        ensuite = "Ensuite : " + _avec_point(", ".join(morceaux_ensuite))
     else:
         ensuite = "Ensuite : ⌘K pour lancer un ordre ou noter une idée."
 
@@ -3464,6 +3735,7 @@ def vue(
         "rail": rl,
         "idees": d.idees,
         "atelier_disponible": d.atelier_disponible and d.atelier_erreur is None,
+        "assistant_disponible": _assistant_moteur.assistant_disponible(cfg),
         "depots_atelier": [] if d.atelier_erreur is not None else d.depots_atelier,
         "approbations_ids": [c.id for c in d.cartes],
         "options_ordres": d.options_ordres,
