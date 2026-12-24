@@ -106,6 +106,9 @@ _STATUT_PAR_CODE: dict[str, int] = {
     "NON_IMPLEMENTE": 501,
     "IDENTIFIANT_INVALIDE": 400,
     "LIEN_SYMBOLIQUE_INTERDIT": 403,
+    "SOURCE_REFUSEE": 403,
+    "SOURCE_INTROUVABLE": 404,
+    "SOURCE_TROP_VOLUMINEUSE": 413,
     "TOUR_ACTIF_EXISTANT": 409,
     "CONVERSATION_INTROUVABLE": 404,
     "TOUR_INTROUVABLE": 404,
@@ -963,6 +966,14 @@ def creer_app(
         )
         return JSONResponse({"version_api": noyau.VERSION_API, **res})
 
+    async def api_assistant_source(request: Request) -> JSONResponse:
+        c = obtenir_cfg()
+        chemin = request.query_params.get("chemin")
+        if chemin is None or not chemin:
+            raise ErreurTrone("PARAMETRE_INVALIDE", "Le paramètre 'chemin' est obligatoire.")
+        res = await anyio.to_thread.run_sync(noyau.lire_source_assistant, c, chemin)
+        return JSONResponse({"version_api": noyau.VERSION_API, **res})
+
     # ── Routes HTML : Page unique, fragments htmx (10 s) et actions ──────────
 
     async def page_accueil(_request: Request) -> HTMLResponse:
@@ -1395,6 +1406,11 @@ def creer_app(
             "/api/assistant/propositions/executer",
             api_assistant_executer_proposition,
             methods=["POST"],
+        ),
+        Route(
+            "/api/assistant/source",
+            api_assistant_source,
+            methods=["GET"],
         ),
         # PWA, redirection externe validée et statiques
         Route("/sortie/veille/{ident:str}", route_sortie_veille, methods=["GET"]),

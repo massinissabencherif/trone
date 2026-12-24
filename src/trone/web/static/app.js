@@ -1,10 +1,384 @@
 "use strict";
 
-/* Trône de la Forge v0.2 — phrase-instrument, anneau, lentilles, rail, palette ⌘K.
+/* Trône de la Forge v0.4 — phrase-instrument, anneau, lentilles, rail, palette ⌘K, panneau assistant.
  * Aucun HTML brut injecté (DOM construit exclusivement via textContent / createElement).
- * Aucun style en ligne (placement par CSSStyleSheet / adoptedStyleSheets et attributs SVG).
+ * Aucun attribut de présentation en ligne (placement par CSSStyleSheet / adoptedStyleSheets et attributs SVG).
  */
+
+// ── Fonctions pures partagées : sources de la carte, Markdown sûr, fusion du flux ──
+const RACINES_SOURCE_CARTE = new Set(["hub", "archives", "atelier", "banc"]);
+const EXTENSIONS_SOURCE_CARTE = new Set([".md", ".txt", ".json", ".jsonl", ".toml", ".py"]);
+const DELAI_FLUX_MS = 300;
+const DELAI_FLUX_CACHE_MS = 2000;
+const DELAI_REPRISE_BASE_MS = 600;
+const DELAI_REPRISE_MAX_MS = 5000;
+
+function estCheminSourceCarte(brut) {
+  if (typeof brut !== "string") return null;
+  const texte = brut.trim();
+  if (!texte || texte.length > 512) return null;
+  const m = /^([a-z]+)\/([^\s:#?\\]+?)(?::(\d+(?:-\d+)?))?$/.exec(texte);
+  if (!m) return null;
+  const racine = m[1];
+  const reste = m[2];
+  const lignes = m[3] || "";
+  if (!RACINES_SOURCE_CARTE.has(racine)) return null;
+  if (reste.startsWith("/") || reste.endsWith("/") || reste.includes("//")) return null;
+  const segments = reste.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return null;
+    if (seg.startsWith(".")) return null;
+    const bas = seg.toLowerCase();
+    if (bas === "jeton" || bas.startsWith("jeton.")) return null;
+    if (bas.endsWith(".pem") || bas.endsWith(".key")) return null;
+    if (bas.startsWith(".env") || bas === ".git") return null;
+  }
+  const dernier = segments[segments.length - 1];
+  const idxPoint = dernier.lastIndexOf(".");
+  if (idxPoint <= 0) return null;
+  const ext = dernier.slice(idxPoint).toLowerCase();
+  if (!EXTENSIONS_SOURCE_CARTE.has(ext)) return null;
+  return { chemin: `${racine}/${reste}`, lignes };
+}
+
+function rendreInlinesMarkdown(texte, { onSource = null, doc = document, dansGras = false } = {}) {
+  const frag = doc.createDocumentFragment();
+  if (!texte) return frag;
+  let tampon = "";
+  let i = 0;
+
+  function viderTampon() {
+    if (tampon) {
+      frag.appendChild(doc.createTextNode(tampon));
+      tampon = "";
+    }
+  }
+
+  while (i < texte.length) {
+    if (texte[i] === "`") {
+      const fin = texte.indexOf("`", i + 1);
+      if (fin > i + 1) {
+        viderTampon();
+        const contenu = texte.slice(i + 1, fin);
+        const src = estCheminSourceCarte(contenu);
+        if (src && typeof onSource === "function") {
+          const btn = doc.createElement("button");
+          btn.setAttribute("type", "button");
+          btn.className = "source-bouton";
+          btn.setAttribute("data-source-chemin", src.chemin);
+          if (src.lignes) btn.setAttribute("data-source-lignes", src.lignes);
+          const codeEl = doc.createElement("code");
+          codeEl.textContent = contenu;
+          btn.appendChild(codeEl);
+          btn.addEventListener("click", () => onSource(src.chemin, src.lignes));
+          frag.appendChild(btn);
+        } else {
+          const codeEl = doc.createElement("code");
+          codeEl.className = "md-code-ligne";
+          codeEl.textContent = contenu;
+          frag.appendChild(codeEl);
+        }
+        i = fin + 1;
+        continue;
+      }
+    }
+    if (!dansGras && texte[i] === "*" && texte[i + 1] === "*") {
+      const fin = texte.indexOf("**", i + 2);
+      if (fin > i + 2) {
+        viderTampon();
+        const fort = doc.createElement("strong");
+        fort.appendChild(
+          rendreInlinesMarkdown(texte.slice(i + 2, fin), { onSource, doc, dansGras: true })
+        );
+        frag.appendChild(fort);
+        i = fin + 2;
+        continue;
+      }
+    }
+    tampon += texte[i];
+    i += 1;
+  }
+  viderTampon();
+  return frag;
+}
+
+function decouperLigneTableau(ligne) {
+  let propre = ligne.trim();
+  if (propre.startsWith("|")) propre = propre.slice(1);
+  if (propre.endsWith("|")) propre = propre.slice(0, -1);
+  return propre.split("|").map((c) => c.trim());
+}
+
+function estSeparateurTableau(ligne) {
+  return /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(ligne);
+}
+
+function ouvrirClotureCode(ligne) {
+  const m = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(ligne);
+  if (!m) return null;
+  const marque = m[1];
+  const info = m[2] || "";
+  if (marque[0] === "`" && info.includes("`")) return null;
+  return { car: marque[0], taille: marque.length };
+}
+
+function fermerClotureCode(ligne, cloture) {
+  const m = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(ligne);
+  if (!m) return false;
+  return m[1][0] === cloture.car && m[1].length >= cloture.taille;
+}
+
+function rendreMarkdown(texte, { onSource = null, doc = document } = {}) {
+  const frag = doc.createDocumentFragment();
+  if (typeof texte !== "string" || !texte) return frag;
+  const lignes = texte.replace(/\r\n?/g, "\n").split("\n");
+  let i = 0;
+
+  function estDebutBlocSpecial(idx) {
+    const l = lignes[idx];
+    if (l === undefined || !l.trim()) return true;
+    if (ouvrirClotureCode(l)) return true;
+    if (/^#{1,6}\s+\S/.test(l)) return true;
+    if (/^\s*[-*+]\s+/.test(l)) return true;
+    if (/^\s*\d+\.\s+/.test(l)) return true;
+    if (l.includes("|") && idx + 1 < lignes.length && estSeparateurTableau(lignes[idx + 1])) {
+      return true;
+    }
+    return false;
+  }
+
+  while (i < lignes.length) {
+    const ligne = lignes[i];
+    if (!ligne.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // 1. Bloc de code clôturé
+    const cloture = ouvrirClotureCode(ligne);
+    if (cloture) {
+      i += 1;
+      const codeLignes = [];
+      while (i < lignes.length && !fermerClotureCode(lignes[i], cloture)) {
+        codeLignes.push(lignes[i]);
+        i += 1;
+      }
+      if (i < lignes.length) i += 1;
+      const pre = doc.createElement("pre");
+      pre.className = "md-code-bloc";
+      const codeEl = doc.createElement("code");
+      codeEl.textContent = codeLignes.join("\n");
+      pre.appendChild(codeEl);
+      frag.appendChild(pre);
+      continue;
+    }
+
+    // 2. Titre (# à ######)
+    const mTitre = /^(#{1,6})\s+(.+?)\s*#*$/.exec(ligne);
+    if (mTitre) {
+      const niveau = mTitre[1].length;
+      const hEl = doc.createElement(`h${niveau}`);
+      hEl.className = `md-titre md-titre-${niveau}`;
+      hEl.appendChild(rendreInlinesMarkdown(mTitre[2], { onSource, doc }));
+      frag.appendChild(hEl);
+      i += 1;
+      continue;
+    }
+
+    // 3. Tableau simple (ligne d'en-tête + ligne de séparation)
+    if (ligne.includes("|") && i + 1 < lignes.length && estSeparateurTableau(lignes[i + 1])) {
+      const entetes = decouperLigneTableau(ligne);
+      i += 2;
+      const corpsLignes = [];
+      while (i < lignes.length && lignes[i].trim() && lignes[i].includes("|")) {
+        corpsLignes.push(decouperLigneTableau(lignes[i]));
+        i += 1;
+      }
+      const wrap = doc.createElement("div");
+      wrap.className = "md-table-wrap";
+      const table = doc.createElement("table");
+      table.className = "md-table";
+      const thead = doc.createElement("thead");
+      const trH = doc.createElement("tr");
+      entetes.forEach((cell) => {
+        const th = doc.createElement("th");
+        th.appendChild(rendreInlinesMarkdown(cell, { onSource, doc }));
+        trH.appendChild(th);
+      });
+      thead.appendChild(trH);
+      table.appendChild(thead);
+
+      if (corpsLignes.length) {
+        const tbody = doc.createElement("tbody");
+        corpsLignes.forEach((row) => {
+          const tr = doc.createElement("tr");
+          for (let c = 0; c < entetes.length; c += 1) {
+            const td = doc.createElement("td");
+            td.appendChild(rendreInlinesMarkdown(row[c] || "", { onSource, doc }));
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+      }
+      wrap.appendChild(table);
+      frag.appendChild(wrap);
+      continue;
+    }
+
+    // 4. Liste à puces
+    if (/^\s*[-*+]\s+/.test(ligne)) {
+      const ul = doc.createElement("ul");
+      ul.className = "md-liste";
+      while (i < lignes.length && /^\s*[-*+]\s+/.test(lignes[i])) {
+        const itemTxt = lignes[i].replace(/^\s*[-*+]\s+/, "");
+        const li = doc.createElement("li");
+        li.appendChild(rendreInlinesMarkdown(itemTxt, { onSource, doc }));
+        ul.appendChild(li);
+        i += 1;
+      }
+      frag.appendChild(ul);
+      continue;
+    }
+
+    // 5. Liste numérotée
+    if (/^\s*\d+\.\s+/.test(ligne)) {
+      const ol = doc.createElement("ol");
+      ol.className = "md-liste";
+      while (i < lignes.length && /^\s*\d+\.\s+/.test(lignes[i])) {
+        const itemTxt = lignes[i].replace(/^\s*\d+\.\s+/, "");
+        const li = doc.createElement("li");
+        li.appendChild(rendreInlinesMarkdown(itemTxt, { onSource, doc }));
+        ol.appendChild(li);
+        i += 1;
+      }
+      frag.appendChild(ol);
+      continue;
+    }
+
+    // 6. Paragraphe
+    const paraLignes = [];
+    while (i < lignes.length && !estDebutBlocSpecial(i)) {
+      paraLignes.push(lignes[i].trim());
+      i += 1;
+    }
+    if (!paraLignes.length) {
+      paraLignes.push(ligne.trim());
+      i += 1;
+    }
+    const p = doc.createElement("p");
+    p.className = "md-p";
+    p.appendChild(rendreInlinesMarkdown(paraLignes.join(" "), { onSource, doc }));
+    frag.appendChild(p);
+  }
+  return frag;
+}
+
+function extraireBlocsComplets(texte) {
+  if (typeof texte !== "string" || !texte) {
+    return { blocs: [], reste: "" };
+  }
+  const norm = texte.replace(/\r\n?/g, "\n");
+  const parties = norm.split(/\n{2,}/);
+  if (parties.length <= 1) {
+    return { blocs: [], reste: norm };
+  }
+  const reste = parties.pop() || "";
+  const blocs = parties.filter((b) => b.trim().length > 0);
+  return { blocs, reste };
+}
+
+function creerEtatFlux(curseurInitial = 0) {
+  return {
+    curseur: typeof curseurInitial === "number" && curseurInitial >= 0 ? curseurInitial : 0,
+    accuse: "Message reçu, l'assistant démarre…",
+    lecturesCount: 0,
+    derniereLecture: "",
+    texteFlux: "",
+    texteFinal: null,
+    propositions: [],
+    fini: false,
+    etat: "en_cours",
+    erreur: "",
+  };
+}
+
+function fusionnerEvenementsFlux(etat, evenements, curseurServeur = null, finiServeur = false) {
+  const suivant = {
+    ...etat,
+    propositions: Array.isArray(etat.propositions) ? [...etat.propositions] : [],
+  };
+  const liste = Array.isArray(evenements) ? evenements : [];
+  for (const ev of liste) {
+    if (!ev || typeof ev !== "object") continue;
+    const n = typeof ev.n === "number" ? ev.n : null;
+    if (n !== null && n <= suivant.curseur) continue;
+    if (n !== null) suivant.curseur = n;
+    const type = String(ev.type || "");
+    const contenu = ev.contenu;
+    if (type === "accuse") {
+      suivant.accuse = typeof contenu === "string" && contenu.trim() ? contenu.trim() : suivant.accuse;
+    } else if (type === "lecture") {
+      suivant.lecturesCount += 1;
+      suivant.derniereLecture = typeof contenu === "string" ? contenu.trim() : "";
+    } else if (type === "texte") {
+      if (typeof contenu === "string" && contenu.length > 0) {
+        suivant.texteFlux += contenu;
+      }
+    } else if (type === "propositions") {
+      if (Array.isArray(contenu)) {
+        suivant.propositions = contenu;
+      }
+    } else if (type === "fin") {
+      suivant.fini = true;
+      suivant.etat = "fini";
+      if (typeof contenu === "string" && contenu.length > 0) {
+        suivant.texteFinal = contenu;
+      }
+    } else if (type === "erreur") {
+      suivant.fini = true;
+      suivant.etat = "erreur";
+      suivant.erreur =
+        typeof contenu === "string" && contenu.trim()
+          ? contenu.trim()
+          : "L'assistant a rencontré une erreur.";
+    } else if (type === "arret") {
+      suivant.fini = true;
+      suivant.etat = "arrete";
+    }
+  }
+  if (typeof curseurServeur === "number" && curseurServeur > suivant.curseur) {
+    suivant.curseur = curseurServeur;
+  }
+  if (finiServeur) {
+    suivant.fini = true;
+    if (suivant.etat === "en_cours") suivant.etat = "fini";
+  }
+  return suivant;
+}
+
+function calculerDelaiReprise(nbErreurs, pageCachee = false) {
+  if (nbErreurs > 0) {
+    const exp = DELAI_REPRISE_BASE_MS * Math.pow(2, Math.min(nbErreurs - 1, 6));
+    const borne = Math.min(DELAI_REPRISE_MAX_MS, exp);
+    return pageCachee ? Math.max(borne, DELAI_FLUX_CACHE_MS) : borne;
+  }
+  return pageCachee ? DELAI_FLUX_CACHE_MS : DELAI_FLUX_MS;
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    estCheminSourceCarte,
+    rendreMarkdown,
+    extraireBlocsComplets,
+    creerEtatFlux,
+    fusionnerEvenementsFlux,
+    calculerDelaiReprise,
+  };
+}
+
 (function () {
+  if (typeof document === "undefined" || typeof window === "undefined") return;
   // Configuration sécurisée htmx (section 7)
   if (window.htmx && window.htmx.config) {
     window.htmx.config.allowEval = false;
@@ -219,7 +593,11 @@
       if (!resp.ok) {
         const msg = data.message || `Erreur HTTP ${resp.status}`;
         const code = data.code ? `[${data.code}] ` : "";
-        throw new Error(code + msg);
+        const err = new Error(code + msg);
+        err.code = data.code || "";
+        err.status = resp.status;
+        err.details = data.details || null;
+        throw err;
       }
       return data;
     } finally {
@@ -404,6 +782,22 @@
       }
       return;
     }
+    if (geste.action === "voir_plan_etude" || geste.action === "valider_plan_etude") {
+      const mId = /\/api\/commandes\/([^/]+)/.exec(geste.url || "");
+      const cmdId = mId ? mId[1] : "";
+      if (cmdId) {
+        ouvrirVuePlanEtude(cmdId, geste.titre_commande || cmdId);
+      }
+      return;
+    }
+    if (geste.action === "lire_rapport") {
+      const mId = /\/api\/commandes\/([^/]+)/.exec(geste.url || "");
+      const cmdId = mId ? mId[1] : "";
+      if (cmdId) {
+        ouvrirVueRapportCommande(cmdId, geste.titre_commande || cmdId);
+      }
+      return;
+    }
     if (geste.action === "transformer_idee") {
       const texteInitial = (geste.payload && geste.payload.texte) || "";
       ouvrirPanneauPalette(
@@ -412,11 +806,17 @@
       );
       return;
     }
-    if (geste.action === "corriger_spec" || geste.action === "renvoyer") {
-      const titrePanneau =
-        geste.action === "corriger_spec"
-          ? `Corriger la spec · ${geste.titre_commande || ""}`
-          : `Renvoyer · ${geste.titre_commande || ""}`;
+    if (
+      geste.action === "corriger_spec" ||
+      geste.action === "renvoyer" ||
+      geste.action === "corriger_plan_etude"
+    ) {
+      let titrePanneau = `Renvoyer · ${geste.titre_commande || ""}`;
+      if (geste.action === "corriger_spec") {
+        titrePanneau = `Corriger la spec · ${geste.titre_commande || ""}`;
+      } else if (geste.action === "corriger_plan_etude") {
+        titrePanneau = `Corriger le plan · ${geste.titre_commande || ""}`;
+      }
       ouvrirPanneauPalette(
         titrePanneau,
         construireFormulaireRemarque(geste, { onSucces: fermerPalette })
@@ -474,6 +874,9 @@
       } else if (geste.action === "reprendre") {
         await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
         avis("Reprise de la commande lancée.");
+      } else if (geste.action === "classer") {
+        await apiRequete(geste.url, { method: "POST", body: geste.payload || {} });
+        avis("Rapport classé.");
       }
       await rafraichirVue({ forcer: true });
     } catch (err) {
@@ -1184,7 +1587,9 @@
       placeholder: "Précise ta remarque pour l'Atelier…",
       required: true,
     });
-    const libelleBtn = geste.action === "corriger_spec" ? "Envoyer la correction" : "Renvoyer la commande";
+    let libelleBtn = "Renvoyer la commande";
+    if (geste.action === "corriger_spec") libelleBtn = "Envoyer la correction";
+    else if (geste.action === "corriger_plan_etude") libelleBtn = "Corriger le plan";
     const btn = h("button", { type: "submit", class: "geste" }, libelleBtn);
     return h(
       "form",
@@ -1200,7 +1605,10 @@
               method: "POST",
               body: { ...(geste.payload || {}), remarque },
             });
-            avis(geste.action === "corriger_spec" ? "Correction de spec demandée." : "Commande renvoyée.");
+            let msgOk = "Commande renvoyée.";
+            if (geste.action === "corriger_spec") msgOk = "Correction de spec demandée.";
+            else if (geste.action === "corriger_plan_etude") msgOk = "Correction du plan demandée.";
+            avis(msgOk);
             await rafraichirVue({ forcer: true });
             if (onSucces) onSucces();
           } catch (err) {
@@ -1447,7 +1855,13 @@
 
   function entreesPalette() {
     const d = vueCourante;
-    const verbes = [];
+    const verbes = [
+      [
+        "Demander à l'assistant",
+        "Assistant · A",
+        () => ouvrirPanneauAssistant(declencheur || document.activeElement),
+      ],
+    ];
     if (d && d.atelier_disponible) {
       verbes.push([
         "Passer une commande",
@@ -1554,7 +1968,7 @@
   function ouvrirPanneauPalette(titre, contenu) {
     const p = $("#palette");
     const panneau = $("#palette-panneau");
-    declencheur = declencheur || document.activeElement;
+    if (!p.open) declencheur = document.activeElement;
     $("#feuille").hidden = true;
     $("#resultats").hidden = true;
     $("#recherche").hidden = true;
@@ -1576,6 +1990,1243 @@
 
   function ouvrirPanneauTexte(titre, texteBrut) {
     ouvrirPanneauPalette(titre, h("pre", { class: "texte-brut" }, texteBrut));
+  }
+
+  // ── Vues partagées : sources de la carte, plan d'étude et rapports ──────────
+  async function ouvrirSource(chemin, lignes = "") {
+    if (!chemin) return;
+    const corps = h("div", { class: "vue-document", "hx-disable": true });
+    corps.append(h("p", { class: "detail" }, "Chargement de la source…"));
+    ouvrirPanneauPalette(`Source · ${chemin}${lignes ? ":" + lignes : ""}`, corps);
+    try {
+      const res = await apiRequete(`/api/assistant/source?chemin=${encodeURIComponent(chemin)}`);
+      const meta = [];
+      if (res.racine) meta.push(res.racine);
+      if (typeof res.taille === "number") {
+        meta.push(res.taille >= 1024 ? `${(res.taille / 1024).toFixed(1)} Ko` : `${res.taille} o`);
+      }
+      if (lignes) meta.push(`lignes ${lignes}`);
+      corps.replaceChildren(
+        h("p", { class: "vue-document-meta" }, meta.join(" · ")),
+        h("pre", { class: "texte-brut" }, res.contenu || "(fichier vide)")
+      );
+    } catch (err) {
+      corps.replaceChildren(h("p", { class: "msg-erreur-inline", role: "alert" }, err.message));
+    }
+  }
+
+  function formaterPlanEtudeSecours(cmd) {
+    if (cmd && typeof cmd.plan_etude_markdown === "string" && cmd.plan_etude_markdown.trim()) {
+      return cmd.plan_etude_markdown;
+    }
+    if (cmd && cmd.plan_etude && typeof cmd.plan_etude === "object") {
+      return "```json\n" + JSON.stringify(cmd.plan_etude, null, 2) + "\n```";
+    }
+    return "(plan d'étude indisponible pour l'instant)";
+  }
+
+  async function ouvrirVuePlanEtude(commandeId, titreInitial = "") {
+    const conteneur = h("div", { class: "vue-document", "hx-disable": true });
+    const zoneStatut = h("p", { class: "vue-document-statut", role: "status", hidden: true });
+    const zoneMeta = h("p", { class: "vue-document-meta" }, "Chargement du plan d'étude…");
+    const zoneContenu = h("div", { class: "md-contenu" });
+    const btnValider = h(
+      "button",
+      { type: "button", class: "geste geste-accent", disabled: true },
+      "Valider le plan d'étude"
+    );
+    const btnCorriger = h("button", { type: "button", class: "geste", disabled: true }, "Corriger");
+    const barreActions = h("div", { class: "vue-document-actions" }, btnValider, btnCorriger);
+    const zoneCorrection = h("div", { class: "vue-document-correction", hidden: true });
+
+    conteneur.append(zoneMeta, zoneStatut, zoneContenu, barreActions, zoneCorrection);
+    ouvrirPanneauPalette(`Plan d'étude · ${titreInitial || commandeId}`, conteneur);
+
+    let revisionAffichee = null;
+    let commandeAffichee = null;
+
+    function afficherStatut(texte, estErreur = false) {
+      zoneStatut.textContent = texte;
+      zoneStatut.className = estErreur ? "msg-erreur-inline" : "vue-document-statut";
+      zoneStatut.hidden = !texte;
+    }
+
+    async function chargerPlan({ messageStatut = "" } = {}) {
+      revisionAffichee = null;
+      commandeAffichee = null;
+      btnValider.disabled = true;
+      btnCorriger.disabled = true;
+      zoneCorrection.hidden = true;
+      zoneCorrection.replaceChildren();
+      if (messageStatut) afficherStatut(messageStatut, true);
+      else afficherStatut("");
+      try {
+        const res = await apiRequete(`/api/commandes/${encodeURIComponent(commandeId)}`);
+        const cmd = res.commande || {};
+        commandeAffichee = cmd;
+        const rev = typeof cmd.revision === "number" ? cmd.revision : null;
+        const planMd = formaterPlanEtudeSecours(cmd);
+        const info = [
+          cmd.depot ? `Dépôt : ${cmd.depot}` : null,
+          cmd.etat ? `État : ${cmd.etat}` : null,
+          rev !== null ? `Révision ${rev}` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        zoneMeta.textContent = info || commandeId;
+        zoneContenu.replaceChildren(rendreMarkdown(planMd, { onSource: ouvrirSource }));
+        revisionAffichee = rev;
+        const peutValider = cmd.etat === "etude_plan_propose" && revisionAffichee !== null;
+        btnValider.disabled = !peutValider;
+        btnCorriger.disabled = !peutValider;
+        if (!peutValider && !messageStatut) {
+          afficherStatut("Ce plan d'étude n'est plus en attente de validation.", false);
+        }
+      } catch (err) {
+        afficherStatut(err.message, true);
+      }
+    }
+
+    btnValider.addEventListener("click", async () => {
+      if (btnValider.disabled || revisionAffichee === null) return;
+      const revEnvoyee = revisionAffichee;
+      btnValider.disabled = true;
+      btnCorriger.disabled = true;
+      try {
+        await apiRequete(`/api/commandes/${encodeURIComponent(commandeId)}/valider-plan-etude`, {
+          method: "POST",
+          body: {
+            revision: revEnvoyee,
+            cle_idempotence: `${commandeId}:${revEnvoyee}:valider_plan_etude`,
+          },
+        });
+        avis("Plan d'étude validé.");
+        fermerPalette();
+        await rafraichirVue({ forcer: true });
+        if (assistantConversationId) {
+          chargerConversationAssistant(assistantConversationId, { silencieux: true });
+        }
+      } catch (err) {
+        if (err.code === "REVISION_PERIMEE" || err.status === 409) {
+          await chargerPlan({
+            messageStatut:
+              "Ce plan d'étude a changé entre-temps (révision périmée). Le plan à jour a été rechargé et rien n'a été validé.",
+          });
+          return;
+        }
+        afficherStatut(err.message, true);
+        btnValider.disabled = false;
+        btnCorriger.disabled = false;
+      }
+    });
+
+    btnCorriger.addEventListener("click", () => {
+      if (btnCorriger.disabled || revisionAffichee === null) return;
+      if (!zoneCorrection.hidden) {
+        zoneCorrection.hidden = true;
+        return;
+      }
+      const champRem = h("textarea", {
+        class: "champ",
+        rows: 3,
+        maxlength: 5000,
+        placeholder: "Précise ce qu'il faut ajuster dans le plan d'étude…",
+        required: true,
+      });
+      const btnEnvoyerCorr = h("button", { type: "submit", class: "geste" }, "Envoyer la correction");
+      const formCorr = h(
+        "form",
+        {
+          class: "form-compact",
+          onsubmit: async (e) => {
+            e.preventDefault();
+            const remarque = champRem.value.trim();
+            if (!remarque || revisionAffichee === null) return;
+            const revEnvoyee = revisionAffichee;
+            btnEnvoyerCorr.disabled = true;
+            btnValider.disabled = true;
+            btnCorriger.disabled = true;
+            try {
+              await apiRequete(`/api/commandes/${encodeURIComponent(commandeId)}/corriger-plan-etude`, {
+                method: "POST",
+                body: {
+                  remarque,
+                  revision: revEnvoyee,
+                  cle_idempotence: `${commandeId}:${revEnvoyee}:corriger_plan_etude`,
+                },
+              });
+              avis("Correction du plan demandée.");
+              fermerPalette();
+              await rafraichirVue({ forcer: true });
+              if (assistantConversationId) {
+                chargerConversationAssistant(assistantConversationId, { silencieux: true });
+              }
+            } catch (err) {
+              if (err.code === "REVISION_PERIMEE" || err.status === 409) {
+                await chargerPlan({
+                  messageStatut:
+                    "Révision périmée : le plan à jour a été rechargé avant toute correction.",
+                });
+                return;
+              }
+              afficherStatut(err.message, true);
+              btnEnvoyerCorr.disabled = false;
+              btnValider.disabled = false;
+              btnCorriger.disabled = false;
+            }
+          },
+        },
+        h("label", {}, "Remarque sur le plan", champRem),
+        btnEnvoyerCorr
+      );
+      zoneCorrection.replaceChildren(formCorr);
+      zoneCorrection.hidden = false;
+      champRem.focus();
+    });
+
+    await chargerPlan();
+  }
+
+  async function ouvrirVueRapportCommande(commandeId, titreInitial = "") {
+    const conteneur = h("div", { class: "vue-document", "hx-disable": true });
+    const zoneStatut = h("p", { class: "vue-document-statut", role: "status", hidden: true });
+    const zoneMeta = h("p", { class: "vue-document-meta" }, "Chargement du rapport…");
+    const zoneContenu = h("div", { class: "md-contenu" });
+    const btnClasser = h("button", { type: "button", class: "geste", hidden: true }, "Classer");
+    const btnResumer = h(
+      "button",
+      { type: "button", class: "geste geste-accent", hidden: true },
+      "Résumer le rapport"
+    );
+    const barreActions = h("div", { class: "vue-document-actions" }, btnResumer, btnClasser);
+
+    conteneur.append(zoneMeta, zoneStatut, zoneContenu, barreActions);
+    ouvrirPanneauPalette(`Rapport · ${titreInitial || commandeId}`, conteneur);
+
+    let revisionCourante = null;
+    let titreEffectif = titreInitial || commandeId;
+
+    try {
+      const [resRap, resCmd] = await Promise.all([
+        apiRequete(`/api/commandes/${encodeURIComponent(commandeId)}/rapport`),
+        apiRequete(`/api/commandes/${encodeURIComponent(commandeId)}`).catch(() => null),
+      ]);
+      const cmd = (resCmd && resCmd.commande) || {};
+      if (cmd.titre) titreEffectif = cmd.titre;
+      revisionCourante = typeof cmd.revision === "number" ? cmd.revision : null;
+      const metaParts = [
+        cmd.nature === "etude" ? "Étude" : cmd.nature === "analyse" ? "Analyse croisée" : null,
+        cmd.depot ? `Dépôt : ${cmd.depot}` : null,
+        cmd.classee ? "Classé" : "Rapport prêt",
+      ].filter(Boolean);
+      zoneMeta.textContent = metaParts.join(" · ") || commandeId;
+      zoneContenu.replaceChildren(
+        rendreMarkdown(resRap.markdown || "(rapport vide)", { onSource: ouvrirSource })
+      );
+
+      if (assistantDisponible) {
+        btnResumer.hidden = false;
+        btnResumer.disabled = Boolean(lecteurFluxActif);
+      }
+      if (!cmd.classee) {
+        btnClasser.hidden = false;
+      }
+    } catch (err) {
+      zoneStatut.textContent = err.message;
+      zoneStatut.className = "msg-erreur-inline";
+      zoneStatut.hidden = false;
+    }
+
+    btnClasser.addEventListener("click", async () => {
+      if (btnClasser.disabled) return;
+      btnClasser.disabled = true;
+      try {
+        const body = revisionCourante !== null ? { revision: revisionCourante } : {};
+        await apiRequete(`/api/commandes/${encodeURIComponent(commandeId)}/classer`, {
+          method: "POST",
+          body,
+        });
+        avis("Rapport classé.");
+        btnClasser.hidden = true;
+        zoneMeta.textContent = `${zoneMeta.textContent.replace("Rapport prêt", "Classé")}`;
+        await rafraichirVue({ forcer: true });
+        if (assistantConversationId) {
+          chargerConversationAssistant(assistantConversationId, { silencieux: true });
+        }
+      } catch (err) {
+        zoneStatut.textContent = err.message;
+        zoneStatut.className = "msg-erreur-inline";
+        zoneStatut.hidden = false;
+        btnClasser.disabled = false;
+      }
+    });
+
+    btnResumer.addEventListener("click", () => {
+      fermerPalette();
+      demarrerResumeRapport(commandeId, titreEffectif);
+    });
+  }
+
+  // ── Panneau de l'assistant de la Forge ───────────────────────────────────────
+  const CLE_SESSION_ASSISTANT = "trone.assistant.session";
+  const RE_IDENT_ASSISTANT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+  const panneauAssistantEl = $("#panneau-assistant");
+  const btnOuvrirAssistantCentre = $("#ouvrir-assistant-centre");
+  const btnFermerAssistant = $("#assistant-fermer");
+  const btnHistoriqueAssistant = $("#assistant-btn-historique");
+  const btnNouveauAssistant = $("#assistant-btn-nouveau");
+  const zoneHistoriqueAssistant = $("#assistant-historique");
+  const listeConversationsEl = $("#assistant-liste-conversations");
+  const zoneIndisponibleAssistant = $("#assistant-indisponible");
+  const filAssistantEl = $("#assistant-fil");
+  const videAssistantEl = $("#assistant-vide");
+  const messagesAssistantEl = $("#assistant-messages");
+  const commandesLieesEl = $("#assistant-commandes-liees");
+  const formAssistantEl = $("#assistant-formulaire");
+  const saisieAssistantEl = $("#assistant-saisie");
+  const btnEnvoyerAssistant = $("#assistant-envoyer");
+  const barreTourEl = $("#assistant-tour-barre");
+  const statutTourEl = $("#assistant-tour-statut");
+  const btnArreterTour = $("#assistant-arreter");
+
+  let assistantOuvert = false;
+  let assistantDisponible =
+    !panneauAssistantEl || panneauAssistantEl.dataset.assistantDisponible !== "false";
+  let declencheurAssistant = null;
+  let assistantConversationId = null;
+  let assistantConversationData = null;
+  let lecteurFluxActif = null;
+  let compteurLecteurFlux = 0;
+
+  function lireSessionAssistant() {
+    try {
+      const brut = window.sessionStorage.getItem(CLE_SESSION_ASSISTANT);
+      if (!brut) return null;
+      const obj = JSON.parse(brut);
+      if (!obj || typeof obj !== "object") return null;
+      const cid =
+        typeof obj.conversation_id === "string" && RE_IDENT_ASSISTANT.test(obj.conversation_id)
+          ? obj.conversation_id
+          : null;
+      const tid =
+        typeof obj.tour_id === "string" && RE_IDENT_ASSISTANT.test(obj.tour_id)
+          ? obj.tour_id
+          : null;
+      const curseur =
+        typeof obj.curseur === "number" && Number.isInteger(obj.curseur) && obj.curseur >= 0
+          ? obj.curseur
+          : 0;
+      if (!cid) return null;
+      return { conversation_id: cid, tour_id: tid, curseur };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function ecrireSessionAssistant({ conversation_id = null, tour_id = null, curseur = 0 } = {}) {
+    try {
+      if (!conversation_id || !RE_IDENT_ASSISTANT.test(conversation_id)) {
+        window.sessionStorage.removeItem(CLE_SESSION_ASSISTANT);
+        return;
+      }
+      const payload = {
+        conversation_id,
+        tour_id: tour_id && RE_IDENT_ASSISTANT.test(tour_id) ? tour_id : null,
+        curseur: typeof curseur === "number" && curseur >= 0 ? Math.floor(curseur) : 0,
+      };
+      window.sessionStorage.setItem(CLE_SESSION_ASSISTANT, JSON.stringify(payload));
+    } catch (_err) {
+      // sessionStorage indisponible
+    }
+  }
+
+  function majDisponibiliteAssistant(disponible) {
+    assistantDisponible = Boolean(disponible);
+    if (panneauAssistantEl) {
+      panneauAssistantEl.dataset.assistantDisponible = String(assistantDisponible);
+    }
+    if (zoneIndisponibleAssistant) {
+      zoneIndisponibleAssistant.hidden = assistantDisponible;
+    }
+    const tourEnCours = Boolean(lecteurFluxActif);
+    if (saisieAssistantEl) {
+      saisieAssistantEl.disabled = !assistantDisponible;
+    }
+    if (btnEnvoyerAssistant) {
+      btnEnvoyerAssistant.disabled = !assistantDisponible || tourEnCours;
+    }
+  }
+
+  function majBarreTourActif(actif, messageStatut = "L'assistant réfléchit…") {
+    if (barreTourEl) barreTourEl.hidden = !actif;
+    if (statutTourEl && messageStatut) statutTourEl.textContent = messageStatut;
+    if (btnEnvoyerAssistant) {
+      btnEnvoyerAssistant.disabled = !assistantDisponible || actif;
+    }
+  }
+
+  function defilerBasAssistant() {
+    if (!filAssistantEl) return;
+    filAssistantEl.scrollTop = filAssistantEl.scrollHeight;
+  }
+
+  function libelleTypeProposition(type) {
+    return (
+      {
+        idee: "Idée",
+        commande: "Commande",
+        analyse: "Analyse croisée",
+        etude: "Étude",
+      }[type] || String(type || "Proposition")
+    );
+  }
+
+  function libelleBoutonProposition(type) {
+    return (
+      {
+        idee: "Garder l'idée",
+        commande: "Passer la commande",
+        analyse: "Lancer l'analyse",
+        etude: "Préparer l'étude",
+      }[type] || "Exécuter"
+    );
+  }
+
+  function ouvrirCommandeDansAtelier(commandeId) {
+    const stDiv = trouverParDataset($("#stations"), ".station", "id", "atelier");
+    if (stDiv) {
+      ouvrirLentille("atelier", stDiv.querySelector("button"));
+    } else if (commandeId) {
+      avis(`Commande ${commandeId} dans l'Atelier.`);
+    }
+  }
+
+  function construireStatutPropositionExecutee(resultat, typeProp) {
+    const res = resultat && typeof resultat === "object" ? resultat : {};
+    const ident = res.commande_id || res.idee_id || res.id || "";
+    const etat = res.etat || "";
+    const morceaux = [];
+    if (typeProp === "idee") {
+      morceaux.push("Idée gardée");
+    } else if (typeProp === "analyse") {
+      morceaux.push("Analyse lancée");
+    } else if (typeProp === "etude") {
+      morceaux.push("Étude préparée");
+    } else {
+      morceaux.push("Commande créée");
+    }
+    if (ident) morceaux.push(ident);
+    if (etat) morceaux.push(etat);
+
+    const bloc = h("div", { class: "proposition-resultat" }, h("span", { class: "proposition-etat" }, morceaux.join(" · ")));
+    if (typeProp !== "idee" && ident) {
+      bloc.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "lien-commande",
+            onclick: () => ouvrirCommandeDansAtelier(ident),
+          },
+          "Voir dans l'Atelier"
+        )
+      );
+    }
+    return bloc;
+  }
+
+  function rendreCarteProposition(prop, { conversationId, tourId, index, actionExistante = null }) {
+    const type = String((prop && prop.type) || "");
+    const carte = h("article", {
+      class: "carte-proposition",
+      "data-proposition-type": type,
+      "data-proposition-index": String(index),
+    });
+
+    const metaBits = [libelleTypeProposition(type)];
+    if (prop.depot) metaBits.push(`Dépôt : ${prop.depot}`);
+    if (type === "commande") metaBits.push("voie normale");
+    if (type === "analyse" && prop.cible && typeof prop.cible === "object") {
+      if (prop.cible.depot) metaBits.push(`Dépôt : ${prop.cible.depot}`);
+      if (prop.cible.document) metaBits.push(`Document : ${prop.cible.document}`);
+    }
+    if (type === "analyse") {
+      const ags = Array.isArray(prop.agents) && prop.agents.length ? prop.agents.join(", ") : "codex, antigravity";
+      metaBits.push(`Agents : ${ags}`);
+    }
+
+    carte.append(h("div", { class: "proposition-entete" }, metaBits.join(" · ")));
+
+    const corps = h("div", { class: "proposition-corps" });
+    if (type === "idee") {
+      corps.append(h("p", { class: "proposition-texte" }, prop.texte || ""));
+    } else if (type === "commande") {
+      if (prop.titre) corps.append(h("p", { class: "proposition-titre" }, prop.titre));
+      corps.append(h("p", { class: "proposition-texte" }, prop.texte || ""));
+    } else if (type === "analyse") {
+      corps.append(h("p", { class: "proposition-texte" }, prop.question || ""));
+      if (prop.cible && Array.isArray(prop.cible.chemins) && prop.cible.chemins.length) {
+        corps.append(
+          h("p", { class: "proposition-chemins" }, `Chemins : ${prop.cible.chemins.join(", ")}`)
+        );
+      }
+    } else if (type === "etude") {
+      corps.append(h("p", { class: "proposition-texte" }, prop.question || ""));
+    } else {
+      corps.append(h("pre", { class: "texte-brut" }, JSON.stringify(prop, null, 2)));
+    }
+    carte.append(corps);
+
+    const pied = h("div", { class: "proposition-pied" });
+    const resultatExistant =
+      actionExistante && typeof actionExistante === "object"
+        ? actionExistante.resultat || actionExistante
+        : null;
+
+    if (resultatExistant && (resultatExistant.id || resultatExistant.commande_id || resultatExistant.idee_id)) {
+      const btnFait = h(
+        "button",
+        { type: "button", class: "geste", disabled: true },
+        libelleBoutonProposition(type)
+      );
+      pied.append(btnFait, construireStatutPropositionExecutee(resultatExistant, type));
+      carte.append(pied);
+      return carte;
+    }
+
+    const btn = h(
+      "button",
+      {
+        type: "button",
+        class: "geste geste-accent",
+        disabled: !conversationId || !tourId,
+      },
+      libelleBoutonProposition(type)
+    );
+    const zoneMsg = h("div", { class: "proposition-message", role: "status", hidden: true });
+
+    btn.addEventListener("click", async () => {
+      if (btn.disabled || !conversationId || !tourId) return;
+      btn.disabled = true;
+      btn.textContent = "Exécution…";
+      zoneMsg.hidden = true;
+      zoneMsg.replaceChildren();
+      try {
+        const res = await apiRequete("/api/assistant/propositions/executer", {
+          method: "POST",
+          body: {
+            conversation_id: conversationId,
+            tour_id: tourId,
+            index,
+          },
+        });
+        btn.textContent = libelleBoutonProposition(type);
+        zoneMsg.replaceChildren(construireStatutPropositionExecutee(res.resultat, type));
+        zoneMsg.hidden = false;
+        await rafraichirVue({ forcer: true });
+        if (assistantConversationId === conversationId && !lecteurFluxActif) {
+          chargerConversationAssistant(conversationId, { silencieux: true });
+        }
+      } catch (err) {
+        if (err.code === "EXECUTION_INCERTAINE") {
+          btn.textContent = "État incertain";
+          zoneMsg.replaceChildren(
+            h(
+              "p",
+              { class: "msg-erreur-inline", role: "alert" },
+              "L'exécution précédente s'est interrompue dans un état incertain. Aucun nouvel essai automatique n'est lancé : vérifie le résultat avant d'agir."
+            )
+          );
+          zoneMsg.hidden = false;
+          return;
+        }
+        btn.disabled = false;
+        btn.textContent = libelleBoutonProposition(type);
+        zoneMsg.replaceChildren(h("p", { class: "msg-erreur-inline", role: "alert" }, err.message));
+        zoneMsg.hidden = false;
+      }
+    });
+
+    pied.append(btn, zoneMsg);
+    carte.append(pied);
+    return carte;
+  }
+
+  function demarrerResumeRapport(commandeId, titre = "") {
+    if (!assistantDisponible) {
+      avis("L'assistant n'est pas disponible sur ce poste.");
+      return;
+    }
+    if (lecteurFluxActif) {
+      avis("Un tour est déjà en cours dans cette conversation.");
+      return;
+    }
+    ouvrirPanneauAssistant(document.activeElement);
+    const libelle = titre ? ` (« ${titre} »)` : "";
+    const msg = `Résume le rapport ${commandeId}${libelle}.`;
+    envoyerMessageAssistant(msg);
+  }
+
+  function rendreCommandesLiees(commandes) {
+    if (!commandesLieesEl) return;
+    const liste = Array.isArray(commandes) ? commandes : [];
+    if (!liste.length) {
+      commandesLieesEl.hidden = true;
+      commandesLieesEl.replaceChildren();
+      return;
+    }
+    const cartes = liste.map((cmd) => {
+      const etat = String(cmd.etat || "");
+      const nature = cmd.nature === "etude" ? "Étude" : cmd.nature === "analyse" ? "Analyse" : "Commande";
+      const classee = Boolean(cmd.classee);
+      const statutTxt =
+        etat === "rapport_pret"
+          ? classee
+            ? "Rapport classé"
+            : "Rapport prêt"
+          : etat === "etude_plan_propose"
+            ? "Plan d'étude à valider"
+            : etat;
+
+      const actions = [];
+      if (etat === "rapport_pret") {
+        actions.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "geste",
+              onclick: () => ouvrirVueRapportCommande(cmd.id, cmd.titre || cmd.id),
+            },
+            "Lire le rapport"
+          )
+        );
+        if (assistantDisponible) {
+          actions.push(
+            h(
+              "button",
+              {
+                type: "button",
+                class: "geste geste-accent",
+                disabled: Boolean(lecteurFluxActif),
+                onclick: () => demarrerResumeRapport(cmd.id, cmd.titre || ""),
+              },
+              "Résumer le rapport"
+            )
+          );
+        }
+        if (!classee) {
+          const btnCls = h(
+            "button",
+            {
+              type: "button",
+              class: "geste",
+              onclick: async () => {
+                btnCls.disabled = true;
+                try {
+                  const body = typeof cmd.revision === "number" ? { revision: cmd.revision } : {};
+                  await apiRequete(`/api/commandes/${encodeURIComponent(cmd.id)}/classer`, {
+                    method: "POST",
+                    body,
+                  });
+                  avis("Rapport classé.");
+                  await rafraichirVue({ forcer: true });
+                  if (assistantConversationId) {
+                    chargerConversationAssistant(assistantConversationId, { silencieux: true });
+                  }
+                } catch (err) {
+                  avis(err.message);
+                  btnCls.disabled = false;
+                }
+              },
+            },
+            "Classer"
+          );
+          actions.push(btnCls);
+        }
+      } else if (etat === "etude_plan_propose") {
+        actions.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "geste geste-accent",
+              onclick: () => ouvrirVuePlanEtude(cmd.id, cmd.titre || cmd.id),
+            },
+            "Voir le plan d'étude"
+          )
+        );
+      } else {
+        actions.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "geste",
+              onclick: () => ouvrirCommandeDansAtelier(cmd.id),
+            },
+            "Voir dans l'Atelier"
+          )
+        );
+      }
+
+      return h(
+        "article",
+        {
+          class: "carte-commande-liee" + (etat === "rapport_pret" && !classee ? " rapport-pret" : ""),
+          "data-commande-id": cmd.id || "",
+          "data-commande-etat": etat,
+        },
+        h("div", { class: "commande-liee-meta" }, `${nature} · ${cmd.depot || "—"} · ${statutTxt}`),
+        h("p", { class: "commande-liee-titre" }, cmd.titre || cmd.id || ""),
+        h("div", { class: "commande-liee-actions" }, ...actions)
+      );
+    });
+
+    commandesLieesEl.replaceChildren(
+      h("h3", { class: "commandes-liees-titre" }, "Orchestrations liées"),
+      ...cartes
+    );
+    commandesLieesEl.hidden = false;
+  }
+
+  function rendreTourStocke(tour, conversationId) {
+    const article = h("article", {
+      class: "assistant-tour",
+      "data-tour-id": tour.tour_id || "",
+    });
+    if (tour.question) {
+      article.append(h("div", { class: "tour-question" }, tour.question));
+    }
+
+    const reponseZone = h("div", { class: "tour-reponse" });
+    const sources = Array.isArray(tour.sources) ? tour.sources : [];
+    if (sources.length) {
+      const nb = sources.length;
+      reponseZone.append(
+        h("p", { class: "tour-lectures" }, `${nb} fichier${nb > 1 ? "s" : ""} lu${nb > 1 ? "s" : ""}`)
+      );
+    }
+
+    const blocs = h("div", { class: "tour-blocs md-contenu", "aria-live": "polite" });
+    if (tour.reponse) {
+      blocs.append(rendreMarkdown(tour.reponse, { onSource: ouvrirSource }));
+    } else if (tour.etat === "arrete") {
+      blocs.append(h("p", { class: "detail" }, "Tour arrêté."));
+    } else if (tour.etat === "erreur") {
+      blocs.append(h("p", { class: "msg-erreur-inline", role: "alert" }, tour.erreur || "Erreur pendant le tour."));
+    }
+    reponseZone.append(blocs);
+
+    const props = Array.isArray(tour.propositions) ? tour.propositions : [];
+    const actionsMap = tour.actions && typeof tour.actions === "object" ? tour.actions : {};
+    if (props.length) {
+      const listeProps = h(
+        "div",
+        { class: "tour-propositions" },
+        ...props.map((prop, idx) =>
+          rendreCarteProposition(prop, {
+            conversationId,
+            tourId: tour.tour_id,
+            index: idx,
+            actionExistante: actionsMap[String(idx)] || null,
+          })
+        )
+      );
+      reponseZone.append(listeProps);
+    }
+
+    article.append(reponseZone);
+    return article;
+  }
+
+  function rendreConversationComplete(conv) {
+    if (!messagesAssistantEl || !videAssistantEl) return;
+    assistantConversationData = conv;
+    const tours = Array.isArray(conv && conv.tours) ? conv.tours : [];
+    const cid = (conv && (conv.id || conv.conversation_id)) || assistantConversationId;
+    if (!tours.length && !lecteurFluxActif) {
+      videAssistantEl.hidden = false;
+      messagesAssistantEl.replaceChildren();
+    } else {
+      videAssistantEl.hidden = true;
+      const toursTermines = tours.filter((t) => t.etat !== "en_cours" && t.etat !== "lancement");
+      messagesAssistantEl.replaceChildren(...toursTermines.map((t) => rendreTourStocke(t, cid)));
+    }
+    rendreCommandesLiees(conv && conv.commandes);
+  }
+
+  function creerDomTourEnCours(question, tourId = "") {
+    const article = h("article", {
+      class: "assistant-tour assistant-tour-actif",
+      "data-tour-id": tourId,
+    });
+    if (question) {
+      article.append(h("div", { class: "tour-question" }, question));
+    }
+    const lectureLigne = h("p", { class: "tour-lectures" }, "Message reçu, l'assistant démarre…");
+    const blocsValides = h("div", { class: "tour-blocs md-contenu", "aria-live": "polite" });
+    const blocEnCours = h("div", { class: "tour-en-cours md-contenu", "aria-live": "off" });
+    const zoneProps = h("div", { class: "tour-propositions", hidden: true });
+    const reponseZone = h("div", { class: "tour-reponse" }, lectureLigne, blocsValides, blocEnCours, zoneProps);
+    article.append(reponseZone);
+    return {
+      article,
+      lectureLigne,
+      blocsValides,
+      blocEnCours,
+      zoneProps,
+      nbBlocsRendus: 0,
+    };
+  }
+
+  function majDomTourEnCours(dom, etatFlux, { conversationId = null, tourId = null } = {}) {
+    if (!dom) return;
+    if (etatFlux.lecturesCount > 0) {
+      const nb = etatFlux.lecturesCount;
+      const suffixe = etatFlux.derniereLecture ? ` · ${etatFlux.derniereLecture}` : "";
+      dom.lectureLigne.textContent = `${nb} fichier${nb > 1 ? "s" : ""} lu${nb > 1 ? "s" : ""}${suffixe}`;
+    } else if (etatFlux.accuse) {
+      dom.lectureLigne.textContent = etatFlux.accuse;
+    }
+
+    if (etatFlux.texteFlux) {
+      const { blocs, reste } = extraireBlocsComplets(etatFlux.texteFlux);
+      // Annonce aria-live="polite" uniquement lorsqu'un bloc complet est terminé (jamais par mot)
+      while (dom.nbBlocsRendus < blocs.length) {
+        const blocEl = h("div", { class: "tour-bloc-fini" });
+        blocEl.append(rendreMarkdown(blocs[dom.nbBlocsRendus], { onSource: ouvrirSource }));
+        dom.blocsValides.append(blocEl);
+        dom.nbBlocsRendus += 1;
+      }
+      if (reste.trim()) {
+        dom.blocEnCours.replaceChildren(rendreMarkdown(reste, { onSource: ouvrirSource }));
+      } else {
+        dom.blocEnCours.replaceChildren();
+      }
+    }
+
+    if (etatFlux.etat === "erreur" && etatFlux.erreur) {
+      dom.blocEnCours.replaceChildren(
+        h("p", { class: "msg-erreur-inline", role: "alert" }, etatFlux.erreur)
+      );
+    } else if (etatFlux.etat === "arrete") {
+      dom.blocEnCours.replaceChildren(h("p", { class: "detail" }, "Tour arrêté."));
+    }
+
+    if (etatFlux.propositions && etatFlux.propositions.length && conversationId && tourId) {
+      dom.zoneProps.replaceChildren(
+        ...etatFlux.propositions.map((prop, idx) =>
+          rendreCarteProposition(prop, { conversationId, tourId, index: idx })
+        )
+      );
+      dom.zoneProps.hidden = false;
+    }
+    defilerBasAssistant();
+  }
+
+  function arreterLecteurFlux() {
+    if (!lecteurFluxActif) return;
+    const ancien = lecteurFluxActif;
+    lecteurFluxActif = null;
+    clearTimeout(ancien.timer);
+    if (ancien.controleur) ancien.controleur.abort();
+    majBarreTourActif(false);
+  }
+
+  function demarrerLecteurFlux(conversationId, tourId, curseurInitial = 0, { question = "", domExistant = null } = {}) {
+    if (
+      lecteurFluxActif &&
+      lecteurFluxActif.conversationId === conversationId &&
+      lecteurFluxActif.tourId === tourId
+    ) {
+      return;
+    }
+    arreterLecteurFlux();
+
+    const jeton = ++compteurLecteurFlux;
+    const dom = domExistant || creerDomTourEnCours(question, tourId);
+    if (!domExistant && messagesAssistantEl) {
+      if (videAssistantEl) videAssistantEl.hidden = true;
+      messagesAssistantEl.append(dom.article);
+      defilerBasAssistant();
+    } else if (dom.article) {
+      dom.article.dataset.tourId = tourId;
+    }
+
+    const lecteur = {
+      jeton,
+      conversationId,
+      tourId,
+      etatFlux: creerEtatFlux(curseurInitial),
+      nbErreurs: 0,
+      timer: null,
+      controleur: null,
+      enVol: false,
+      sonderMaintenant: null,
+      dom,
+    };
+    lecteurFluxActif = lecteur;
+    ecrireSessionAssistant({ conversation_id: conversationId, tour_id: tourId, curseur: curseurInitial });
+    majBarreTourActif(true, "L'assistant réfléchit…");
+
+    function planifierProchain(delaiMs) {
+      if (!lecteurFluxActif || lecteurFluxActif.jeton !== jeton) return;
+      clearTimeout(lecteur.timer);
+      lecteur.timer = setTimeout(sonder, delaiMs);
+    }
+
+    async function sonder() {
+      if (!lecteurFluxActif || lecteurFluxActif.jeton !== jeton) return;
+      if (lecteur.enVol) return;
+      lecteur.enVol = true;
+      const controleur = new AbortController();
+      lecteur.controleur = controleur;
+      try {
+        const url =
+          `/api/assistant/conversations/${encodeURIComponent(conversationId)}` +
+          `/tours/${encodeURIComponent(tourId)}/evenements?apres=${lecteur.etatFlux.curseur}`;
+        const data = await apiRequete(url, { signal: controleur.signal });
+        if (!lecteurFluxActif || lecteurFluxActif.jeton !== jeton || controleur.signal.aborted) return;
+
+        lecteur.nbErreurs = 0;
+        lecteur.etatFlux = fusionnerEvenementsFlux(
+          lecteur.etatFlux,
+          data.evenements,
+          data.curseur,
+          Boolean(data.fini)
+        );
+        ecrireSessionAssistant({
+          conversation_id: conversationId,
+          tour_id: lecteur.etatFlux.fini ? null : tourId,
+          curseur: lecteur.etatFlux.fini ? 0 : lecteur.etatFlux.curseur,
+        });
+        majDomTourEnCours(lecteur.dom, lecteur.etatFlux, { conversationId, tourId });
+
+        if (lecteur.etatFlux.fini) {
+          arreterLecteurFlux();
+          await chargerConversationAssistant(conversationId, { silencieux: true });
+          defilerBasAssistant();
+          return;
+        }
+        majBarreTourActif(true, "L'assistant répond…");
+        planifierProchain(calculerDelaiReprise(0, document.hidden));
+      } catch (err) {
+        if (!lecteurFluxActif || lecteurFluxActif.jeton !== jeton || controleur.signal.aborted) return;
+        if (err.code === "ASSISTANT_INDISPONIBLE" || err.status === 503) {
+          majDisponibiliteAssistant(false);
+          arreterLecteurFlux();
+          return;
+        }
+        if (err.status === 400 || err.status === 404) {
+          lecteur.etatFlux = fusionnerEvenementsFlux(lecteur.etatFlux, [
+            { type: "erreur", contenu: err.message },
+          ]);
+          majDomTourEnCours(lecteur.dom, lecteur.etatFlux, { conversationId, tourId });
+          ecrireSessionAssistant({ conversation_id: conversationId, tour_id: null, curseur: 0 });
+          arreterLecteurFlux();
+          return;
+        }
+        // Erreur réseau : reprise au même curseur avec attente croissante plafonnée à 5 s
+        lecteur.nbErreurs += 1;
+        const attente = calculerDelaiReprise(lecteur.nbErreurs, document.hidden);
+        majBarreTourActif(true, `Reprise dans ${(attente / 1000).toFixed(1)} s…`);
+        planifierProchain(attente);
+      } finally {
+        lecteur.enVol = false;
+      }
+    }
+
+    lecteur.sonderMaintenant = () => {
+      if (!lecteurFluxActif || lecteurFluxActif.jeton !== jeton || lecteur.enVol) return;
+      clearTimeout(lecteur.timer);
+      sonder();
+    };
+
+    sonder();
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && lecteurFluxActif && typeof lecteurFluxActif.sonderMaintenant === "function") {
+      lecteurFluxActif.sonderMaintenant();
+    }
+  });
+
+  async function chargerListeConversations() {
+    if (!listeConversationsEl || !assistantDisponible) return;
+    try {
+      const res = await apiRequete("/api/assistant/conversations");
+      const convs = Array.isArray(res.conversations) ? res.conversations : [];
+      if (!convs.length) {
+        listeConversationsEl.replaceChildren(
+          h("li", { class: "assistant-hist-vide" }, "Aucune conversation enregistrée.")
+        );
+        return;
+      }
+      listeConversationsEl.replaceChildren(
+        ...convs.map((c) => {
+          const cid = c.id || c.conversation_id || "";
+          const titre = c.titre || cid || "Conversation";
+          const actif = cid && cid === assistantConversationId;
+          return h(
+            "li",
+            {},
+            h(
+              "button",
+              {
+                type: "button",
+                class: "assistant-hist-item" + (actif ? " active" : ""),
+                onclick: async () => {
+                  if (zoneHistoriqueAssistant) zoneHistoriqueAssistant.hidden = true;
+                  if (btnHistoriqueAssistant) btnHistoriqueAssistant.setAttribute("aria-expanded", "false");
+                  await chargerConversationAssistant(cid);
+                },
+              },
+              h("span", { class: "assistant-hist-titre" }, titre),
+              c.modifie_le || c.cree_le
+                ? h("span", { class: "assistant-hist-date" }, String(c.modifie_le || c.cree_le).slice(0, 16).replace("T", " "))
+                : null
+            )
+          );
+        })
+      );
+    } catch (err) {
+      if (err.code === "ASSISTANT_INDISPONIBLE" || err.status === 503) {
+        majDisponibiliteAssistant(false);
+        return;
+      }
+      listeConversationsEl.replaceChildren(h("li", { class: "msg-erreur-inline" }, err.message));
+    }
+  }
+
+  async function chargerConversationAssistant(conversationId, { silencieux = false, curseurReprise = 0 } = {}) {
+    if (!conversationId || !RE_IDENT_ASSISTANT.test(conversationId)) return;
+    try {
+      const res = await apiRequete(`/api/assistant/conversations/${encodeURIComponent(conversationId)}`);
+      const conv = res.conversation || {};
+      assistantConversationId = conversationId;
+      majDisponibiliteAssistant(true);
+      rendreConversationComplete(conv);
+
+      const tourActifId =
+        typeof conv.tour_actif === "string" && RE_IDENT_ASSISTANT.test(conv.tour_actif)
+          ? conv.tour_actif
+          : null;
+      ecrireSessionAssistant({
+        conversation_id: conversationId,
+        tour_id: tourActifId,
+        curseur: tourActifId ? curseurReprise : 0,
+      });
+
+      if (tourActifId) {
+        const tours = Array.isArray(conv.tours) ? conv.tours : [];
+        const tourActifObj = tours.find((t) => t.tour_id === tourActifId) || {};
+        demarrerLecteurFlux(conversationId, tourActifId, curseurReprise, {
+          question: tourActifObj.question || "",
+        });
+      }
+    } catch (err) {
+      if (err.code === "ASSISTANT_INDISPONIBLE" || err.status === 503) {
+        majDisponibiliteAssistant(false);
+        return;
+      }
+      if (err.status === 404) {
+        ecrireSessionAssistant({ conversation_id: null });
+        if (!silencieux) avis("Conversation introuvable.");
+        return;
+      }
+      if (!silencieux) avis(err.message);
+    }
+  }
+
+  async function envoyerMessageAssistant(messageExplicite = null) {
+    if (!assistantDisponible) return;
+    if (lecteurFluxActif) return;
+    const texte =
+      typeof messageExplicite === "string"
+        ? messageExplicite.trim()
+        : saisieAssistantEl
+          ? saisieAssistantEl.value.trim()
+          : "";
+    if (!texte) return;
+
+    const textePrecedent = saisieAssistantEl ? saisieAssistantEl.value : "";
+    if (saisieAssistantEl && messageExplicite === null) {
+      saisieAssistantEl.value = "";
+    }
+
+    // Accusé immédiat affiché avant la réponse du serveur (< 200 ms)
+    if (videAssistantEl) videAssistantEl.hidden = true;
+    const domOptimiste = creerDomTourEnCours(texte);
+    if (messagesAssistantEl) {
+      messagesAssistantEl.append(domOptimiste.article);
+      defilerBasAssistant();
+    }
+    majBarreTourActif(true, "Envoi de la demande…");
+
+    try {
+      const payload = { message: texte };
+      if (assistantConversationId) payload.conversation_id = assistantConversationId;
+      const res = await apiRequete("/api/assistant/tours", {
+        method: "POST",
+        body: payload,
+      });
+      assistantConversationId = res.conversation_id;
+      demarrerLecteurFlux(res.conversation_id, res.tour_id, 0, {
+        question: texte,
+        domExistant: domOptimiste,
+      });
+    } catch (err) {
+      majBarreTourActif(false);
+      if (err.code === "ASSISTANT_INDISPONIBLE" || err.status === 503) {
+        majDisponibiliteAssistant(false);
+      }
+      domOptimiste.lectureLigne.textContent = "Envoi impossible";
+      domOptimiste.blocEnCours.replaceChildren(
+        h("p", { class: "msg-erreur-inline", role: "alert" }, err.message)
+      );
+      // Conserve la question si elle venait du champ de saisie
+      if (saisieAssistantEl && messageExplicite === null && !saisieAssistantEl.value) {
+        saisieAssistantEl.value = textePrecedent;
+      }
+    }
+  }
+
+  function nouvelleConversationAssistant() {
+    arreterLecteurFlux();
+    assistantConversationId = null;
+    assistantConversationData = null;
+    ecrireSessionAssistant({ conversation_id: null });
+    if (messagesAssistantEl) messagesAssistantEl.replaceChildren();
+    if (commandesLieesEl) {
+      commandesLieesEl.replaceChildren();
+      commandesLieesEl.hidden = true;
+    }
+    if (videAssistantEl) videAssistantEl.hidden = false;
+    if (zoneHistoriqueAssistant) zoneHistoriqueAssistant.hidden = true;
+    if (btnHistoriqueAssistant) btnHistoriqueAssistant.setAttribute("aria-expanded", "false");
+    if (saisieAssistantEl && !saisieAssistantEl.disabled) saisieAssistantEl.focus();
+  }
+
+  function ouvrirPanneauAssistant(origine = null) {
+    if (!panneauAssistantEl) return;
+    if (!assistantOuvert) {
+      declencheurAssistant = origine || document.activeElement;
+    }
+    fermerLentille(false);
+    fermerPorte(false);
+    assistantOuvert = true;
+    panneauAssistantEl.hidden = false;
+    document.body.classList.add("assistant-ouvert");
+    if (btnOuvrirAssistantCentre) btnOuvrirAssistantCentre.setAttribute("aria-expanded", "true");
+    placer();
+    if (saisieAssistantEl && !saisieAssistantEl.disabled) {
+      saisieAssistantEl.focus();
+    } else if (btnFermerAssistant) {
+      btnFermerAssistant.focus();
+    }
+    if (assistantDisponible && !assistantConversationId) {
+      const sauve = lireSessionAssistant();
+      if (sauve && sauve.conversation_id) {
+        chargerConversationAssistant(sauve.conversation_id, {
+          silencieux: true,
+          curseurReprise: sauve.curseur,
+        });
+      }
+    }
+  }
+
+  function fermerPanneauAssistant(rendreFocus = true) {
+    if (!panneauAssistantEl || !assistantOuvert) return;
+    // Échap / Fermer masque le panneau SANS arrêter le tour actif
+    assistantOuvert = false;
+    panneauAssistantEl.hidden = true;
+    document.body.classList.remove("assistant-ouvert");
+    if (btnOuvrirAssistantCentre) btnOuvrirAssistantCentre.setAttribute("aria-expanded", "false");
+    placer();
+    const cible = declencheurAssistant;
+    declencheurAssistant = null;
+    if (rendreFocus) {
+      if (cible && document.contains(cible) && typeof cible.focus === "function") {
+        cible.focus();
+      } else if (btnOuvrirAssistantCentre && document.contains(btnOuvrirAssistantCentre)) {
+        btnOuvrirAssistantCentre.focus();
+      }
+    }
+  }
+
+  if (btnOuvrirAssistantCentre) {
+    btnOuvrirAssistantCentre.addEventListener("click", () => {
+      if (assistantOuvert) fermerPanneauAssistant(true);
+      else ouvrirPanneauAssistant(btnOuvrirAssistantCentre);
+    });
+  }
+  if (btnFermerAssistant) {
+    btnFermerAssistant.addEventListener("click", () => fermerPanneauAssistant(true));
+  }
+  if (btnNouveauAssistant) {
+    btnNouveauAssistant.addEventListener("click", nouvelleConversationAssistant);
+  }
+  if (btnHistoriqueAssistant && zoneHistoriqueAssistant) {
+    btnHistoriqueAssistant.addEventListener("click", async () => {
+      const seraOuvert = zoneHistoriqueAssistant.hidden;
+      zoneHistoriqueAssistant.hidden = !seraOuvert;
+      btnHistoriqueAssistant.setAttribute("aria-expanded", String(seraOuvert));
+      if (seraOuvert) {
+        await chargerListeConversations();
+      }
+    });
+  }
+  if (btnArreterTour) {
+    btnArreterTour.addEventListener("click", async () => {
+      if (!lecteurFluxActif) return;
+      const { conversationId, tourId } = lecteurFluxActif;
+      btnArreterTour.disabled = true;
+      try {
+        await apiRequete(
+          `/api/assistant/conversations/${encodeURIComponent(conversationId)}/tours/${encodeURIComponent(tourId)}/arreter`,
+          { method: "POST", body: {} }
+        );
+        avis("Arrêt du tour demandé.");
+      } catch (err) {
+        avis(err.message);
+      } finally {
+        btnArreterTour.disabled = false;
+      }
+    });
+  }
+  if (formAssistantEl) {
+    formAssistantEl.addEventListener("submit", (e) => {
+      e.preventDefault();
+      envoyerMessageAssistant();
+    });
+  }
+  if (saisieAssistantEl) {
+    saisieAssistantEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        envoyerMessageAssistant();
+      }
+    });
+  }
+  document.querySelectorAll(".assistant-exemple").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const exemple = btn.dataset.exemple || btn.textContent || "";
+      if (saisieAssistantEl && !saisieAssistantEl.disabled) {
+        saisieAssistantEl.value = exemple;
+        saisieAssistantEl.focus();
+      }
+    });
+  });
+
+  // Reprise silencieuse de la session (identifiants seuls dans sessionStorage) après rechargement
+  const sessionInit = lireSessionAssistant();
+  if (sessionInit && sessionInit.conversation_id && assistantDisponible) {
+    chargerConversationAssistant(sessionInit.conversation_id, {
+      silencieux: true,
+      curseurReprise: sessionInit.curseur,
+    });
   }
 
   function montrerFeuille() {
@@ -1606,7 +3257,9 @@
   const paletteEl = $("#palette");
   if (paletteEl) {
     paletteEl.addEventListener("close", () => {
-      if (declencheur && document.contains(declencheur)) declencheur.focus();
+      const cible = declencheur;
+      declencheur = null;
+      if (cible && document.contains(cible)) cible.focus();
     });
     paletteEl.addEventListener("click", (e) => {
       if (e.target === paletteEl) fermerPalette();
@@ -1652,11 +3305,21 @@
         annulerGesteFort();
         return;
       }
+      if (assistantOuvert) {
+        fermerPanneauAssistant(true);
+        return;
+      }
       if (ouverte) fermerLentille(true);
       else if (porteOuverte !== null) fermerPorte(true);
       return;
     }
     if (saisie || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      if (assistantOuvert) fermerPanneauAssistant(true);
+      else ouvrirPanneauAssistant(document.activeElement);
+      return;
+    }
     if (/^[1-7]$/.test(e.key) && vueCourante) {
       const id = vueCourante.ordre_stations[Number(e.key) - 1];
       if (id) {
@@ -1672,6 +3335,35 @@
     }
   });
 
+  function signatureCommandesLiees(liste) {
+    if (!Array.isArray(liste)) return "";
+    return liste
+      .map((c) => `${c.id || ""}:${c.etat || ""}:${c.classee ? 1 : 0}:${c.revision ?? ""}`)
+      .join("|");
+  }
+
+  function synchroniserCommandesLieesDepuisVue(d) {
+    if (!assistantConversationId || !d || !d.stations || !d.stations.atelier) return;
+    const items = Array.isArray(d.stations.atelier.items) ? d.stations.atelier.items : [];
+    const liees = items
+      .filter((it) => it && it.meta && it.meta.type === "commande" && it.meta.conversation_id === assistantConversationId)
+      .map((it) => ({
+        id: it.id,
+        titre: it.quoi,
+        depot: it.meta.depot,
+        nature: it.meta.nature,
+        etat: it.meta.etat,
+        classee: Boolean(it.meta.classee),
+        revision: it.meta.revision,
+      }));
+    const existantes = (assistantConversationData && assistantConversationData.commandes) || [];
+    if (signatureCommandesLiees(liees) === signatureCommandesLiees(existantes)) return;
+    if (assistantConversationData) {
+      assistantConversationData = { ...assistantConversationData, commandes: liees };
+    }
+    rendreCommandesLiees(liees);
+  }
+
   // ── Rafraîchissement /api/vue toutes les 10 s (un seul en vol, génération vérifiée) ──
   function appliquerVue(d) {
     if (requetesTouchIdEnCours > 0 || estGesteFortEnCours()) return;
@@ -1683,6 +3375,10 @@
     majStationsEnPlace(d);
     rendreRail(d);
     majLentilleOuverte(d);
+    if (typeof d.assistant_disponible === "boolean") {
+      majDisponibiliteAssistant(d.assistant_disponible);
+    }
+    synchroniserCommandesLieesDepuisVue(d);
     verifierNouvellesApprobations(d.approbations_ids);
   }
 

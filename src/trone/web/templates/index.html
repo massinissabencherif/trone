@@ -46,6 +46,16 @@
       <p class="avertissements-ligne" id="avertissements" role="status"{% if not vue.avertissements %} hidden{% endif %}>
         {%- if vue.avertissements %}{{ vue.avertissements | join(' · ') }}{% endif -%}
       </p>
+      <p class="centre-assistant">
+        <button
+          type="button"
+          class="lien-assistant"
+          id="ouvrir-assistant-centre"
+          aria-controls="panneau-assistant"
+          aria-expanded="false"
+          aria-keyshortcuts="a"
+        >Demander à l'assistant <span class="raccourci" aria-hidden="true">A</span></button>
+      </p>
     </section>
 
     <nav class="stations" id="stations" aria-label="Stations de la Forge" hx-disable>
@@ -109,6 +119,115 @@
   <div class="feuille" id="feuille" hidden></div>
   <div class="palette-panneau" id="palette-panneau" hidden></div>
 </dialog>
+
+<aside
+  class="panneau-assistant"
+  id="panneau-assistant"
+  role="complementary"
+  aria-label="Assistant de la Forge"
+  data-assistant-disponible="{{ 'true' if vue.assistant_disponible else 'false' }}"
+  hx-disable
+  hidden
+>
+  <header class="assistant-tete">
+    <div class="assistant-tete-titre">
+      <h2 id="assistant-titre">Assistant</h2>
+    </div>
+    <div class="assistant-tete-actions">
+      <button
+        type="button"
+        class="touche"
+        id="assistant-btn-historique"
+        aria-expanded="false"
+        aria-controls="assistant-historique"
+      >Historique</button>
+      <button type="button" class="touche" id="assistant-btn-nouveau">Nouveau</button>
+      <button
+        type="button"
+        class="touche"
+        id="assistant-fermer"
+        aria-label="Fermer le panneau de l'assistant"
+      >Fermer</button>
+    </div>
+  </header>
+
+  <section
+    class="assistant-historique"
+    id="assistant-historique"
+    aria-label="Conversations précédentes"
+    hidden
+  >
+    <p class="assistant-historique-titre">Conversations récentes</p>
+    <ul class="assistant-liste-conversations" id="assistant-liste-conversations"></ul>
+  </section>
+
+  <div
+    class="assistant-indisponible"
+    id="assistant-indisponible"
+    role="status"
+    {% if vue.assistant_disponible %}hidden{% endif %}
+  >
+    <p>L'assistant n'est pas disponible sur ce poste. Le reste du Trône fonctionne normalement.</p>
+  </div>
+
+  <div class="assistant-fil" id="assistant-fil" role="log" aria-label="Échanges avec l'assistant">
+    <div class="assistant-vide" id="assistant-vide">
+      <p class="assistant-vide-intro">
+        Pose une question sur la Forge, demande une analyse croisée, une étude ou une commande.
+      </p>
+      <div class="assistant-exemples" role="group" aria-label="Exemples de demandes">
+        <button
+          type="button"
+          class="assistant-exemple"
+          data-exemple="Sors-moi les 4 derniers projets et les principales difficultés rencontrées."
+        >Sors-moi les 4 derniers projets et les principales difficultés rencontrées.</button>
+        <button
+          type="button"
+          class="assistant-exemple"
+          data-exemple="Analyse les points faibles du dépôt trone avec Codex et Antigravity."
+        >Analyse les points faibles du dépôt trone avec Codex et Antigravity.</button>
+        <button
+          type="button"
+          class="assistant-exemple"
+          data-exemple="Prépare une étude pour comparer deux configurations sur un dépôt."
+        >Prépare une étude pour comparer deux configurations sur un dépôt.</button>
+      </div>
+    </div>
+    <div class="assistant-messages" id="assistant-messages"></div>
+    <section
+      class="assistant-commandes-liees"
+      id="assistant-commandes-liees"
+      aria-label="Commandes et rapports liés"
+      hidden
+    ></section>
+  </div>
+
+  <form class="assistant-saisie-zone" id="assistant-formulaire">
+    <div class="assistant-tour-barre" id="assistant-tour-barre" hidden>
+      <span class="assistant-tour-statut" id="assistant-tour-statut">L'assistant réfléchit…</span>
+      <button type="button" class="geste" id="assistant-arreter">Arrêter</button>
+    </div>
+    <label class="sr-only" for="assistant-saisie">Message pour l'assistant</label>
+    <textarea
+      id="assistant-saisie"
+      class="champ assistant-textarea"
+      name="message"
+      rows="2"
+      maxlength="20000"
+      placeholder="Demander à l'assistant… (Entrée envoie, Maj+Entrée à la ligne)"
+      {% if not vue.assistant_disponible %}disabled{% endif %}
+    ></textarea>
+    <div class="assistant-saisie-actions">
+      <span class="assistant-aide">Entrée envoie · Maj+Entrée à la ligne</span>
+      <button
+        type="submit"
+        class="geste"
+        id="assistant-envoyer"
+        {% if not vue.assistant_disponible %}disabled{% endif %}
+      >Envoyer</button>
+    </div>
+  </form>
+</aside>
 
 <div class="avis" id="avis" role="status"></div>
 <div id="bandeau-touch-id" class="touch-id-overlay" role="alert" aria-live="assertive" hidden>

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
+import stat
 import threading
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,11 @@ from .erreurs import ErreurTrone
 VERSION_API_ASSISTANT = 1
 MESSAGE_MIN = 1
 MESSAGE_MAX = 20_000
+CHEMIN_SOURCE_MAX = 512
+TAILLE_SOURCE_MAX = 500 * 1024
+EXTENSIONS_SOURCE_AUTORISEES: frozenset[str] = frozenset(
+    {".md", ".txt", ".json", ".jsonl", ".toml", ".py"}
+)
 
 _RE_IDENT_STRICT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _MODULES_REQUIS_ASSISTANT: tuple[str, ...] = ("__init__.py", "interface.py", "config.py")
@@ -696,3 +703,167 @@ def executer_proposition(
                 "resultat": resultat,
                 "action": action_obj,
             }
+
+
+# ── Lecture sécurisée des sources de la carte de mémoire ─────────────────────
+
+
+def _racines_sources(cfg: Config) -> dict[str, Path]:
+    """Retourne les racines de la carte autorisées en lecture, issues de la configuration."""
+    return {
+        "hub": cfg.hub,
+        "archives": cfg.archives,
+        "atelier": cfg.labo / "atelier" / "commandes",
+        "banc": cfg.labo / "banc",
+    }
+
+
+def _segment_source_interdit(segment: str) -> bool:
+    if segment in ("", ".", ".."):
+        return True
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in segment):
+        return True
+    if segment.startswith("."):
+        return True
+    bas = segment.lower()
+    if bas == "jeton" or bas.startswith("jeton."):
+        return True
+    if bas.endswith(".pem") or bas.endswith(".key"):
+        return True
+    if bas.startswith(".env") or bas == ".git":
+        return True
+    return False
+
+
+def lire_source(cfg: Config, chemin: str) -> dict[str, Any]:
+    """Lit un fichier texte de la carte (`hub/…`, `archives/…`, `atelier/…`, `banc/…`) en toute sécurité."""
+    if not isinstance(chemin, str) or not chemin:
+        raise ErreurTrone("PARAMETRE_INVALIDE", "Le paramètre 'chemin' est obligatoire.")
+    if len(chemin) > CHEMIN_SOURCE_MAX or chemin != chemin.strip():
+        raise ErreurTrone("SOURCE_REFUSEE", "Chemin de source invalide.")
+    if "\x00" in chemin or "\\" in chemin or "//" in chemin:
+        raise ErreurTrone("SOURCE_REFUSEE", "Chemin de source invalide.")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in chemin):
+        raise ErreurTrone("SOURCE_REFUSEE", "Chemin de source invalide.")
+    if chemin.startswith("/") or chemin.endswith("/") or chemin.startswith("~"):
+        raise ErreurTrone("SOURCE_REFUSEE", "Le chemin de source doit être relatif à la carte.")
+
+    parties = chemin.split("/")
+    if len(parties) < 2:
+        raise ErreurTrone("SOURCE_REFUSEE", "Chemin de source incomplet.")
+
+    racine_nom = parties[0]
+    segments = parties[1:]
+    racines = _racines_sources(cfg)
+    racine = racines.get(racine_nom)
+    if racine is None:
+        raise ErreurTrone(
+            "SOURCE_REFUSEE",
+            f"Racine de source non autorisée : {racine_nom!r}.",
+        )
+
+    for seg in segments:
+        if _segment_source_interdit(seg):
+            raise ErreurTrone("SOURCE_REFUSEE", "Accès refusé à ce chemin.")
+
+    ext = Path(segments[-1]).suffix.lower()
+    if ext not in EXTENSIONS_SOURCE_AUTORISEES:
+        raise ErreurTrone(
+            "SOURCE_REFUSEE",
+            f"Extension non autorisée : {ext or '(aucune)'}.",
+        )
+
+    if racine.is_symlink():
+        raise ErreurTrone(
+            "LIEN_SYMBOLIQUE_INTERDIT",
+            "La racine de source ne peut pas être un lien symbolique.",
+        )
+    if not racine.exists() or not racine.is_dir():
+        raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.")
+
+    try:
+        racine_resolue = racine.resolve(strict=True)
+    except OSError as exc:
+        raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
+
+    courant = racine_resolue
+    for idx, seg in enumerate(segments):
+        courant = courant / seg
+        try:
+            st = os.lstat(courant)
+        except FileNotFoundError as exc:
+            raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
+        except OSError as exc:
+            raise ErreurTrone("SOURCE_INTROUVABLE", "Source inaccessible.") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ErreurTrone(
+                "LIEN_SYMBOLIQUE_INTERDIT",
+                "Les liens symboliques sont interdits dans le chemin d'une source.",
+            )
+        if idx < len(segments) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.")
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                raise ErreurTrone("SOURCE_REFUSEE", "La source demandée n'est pas un fichier ordinaire.")
+
+    try:
+        cible_resolue = courant.resolve(strict=True)
+    except OSError as exc:
+        raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
+
+    if not cible_resolue.is_relative_to(racine_resolue):
+        raise ErreurTrone("SOURCE_REFUSEE", "Chemin hors de la racine autorisée.")
+
+    drapeaux = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(courant), drapeaux)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ErreurTrone(
+                "LIEN_SYMBOLIQUE_INTERDIT",
+                "Les liens symboliques sont interdits dans le chemin d'une source.",
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise ErreurTrone("SOURCE_INTROUVABLE", "Source introuvable.") from exc
+        raise ErreurTrone("SOURCE_INTROUVABLE", "Source inaccessible.") from exc
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ErreurTrone("SOURCE_REFUSEE", "La source demandée n'est pas un fichier ordinaire.")
+        if fst.st_size > TAILLE_SOURCE_MAX:
+            raise ErreurTrone(
+                "SOURCE_TROP_VOLUMINEUSE",
+                "La source dépasse la taille maximale autorisée de 500 Ko.",
+            )
+        morceaux: list[bytes] = []
+        total = 0
+        limite = TAILLE_SOURCE_MAX + 1
+        while total < limite:
+            bloc = os.read(fd, min(65_536, limite - total))
+            if not bloc:
+                break
+            morceaux.append(bloc)
+            total += len(bloc)
+    finally:
+        os.close(fd)
+
+    if total > TAILLE_SOURCE_MAX:
+        raise ErreurTrone(
+            "SOURCE_TROP_VOLUMINEUSE",
+            "La source dépasse la taille maximale autorisée de 500 Ko.",
+        )
+
+    brut = b"".join(morceaux)
+    if b"\x00" in brut:
+        raise ErreurTrone("SOURCE_REFUSEE", "Fichier binaire non autorisé.")
+
+    contenu = brut.decode("utf-8", errors="replace")
+    return {
+        "chemin": chemin,
+        "racine": racine_nom,
+        "extension": ext,
+        "taille": len(brut),
+        "contenu": contenu,
+    }
