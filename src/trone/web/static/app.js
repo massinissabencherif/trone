@@ -2259,8 +2259,7 @@ if (typeof module !== "undefined" && module.exports) {
           return;
         }
         afficherStatut(err.message, true);
-        btnValider.disabled = false;
-        btnCorriger.disabled = false;
+        verifierLecturePlan();
       }
     });
 
@@ -2315,8 +2314,7 @@ if (typeof module !== "undefined" && module.exports) {
               }
               afficherStatut(err.message, true);
               btnEnvoyerCorr.disabled = false;
-              btnValider.disabled = false;
-              btnCorriger.disabled = false;
+              verifierLecturePlan();
             }
           },
         },
@@ -2448,6 +2446,8 @@ if (typeof module !== "undefined" && module.exports) {
   let assistantConversationData = null;
   let lecteurFluxActif = null;
   let envoiAssistantEnCours = false;
+  // Change à chaque changement de conversation : le retour d'un envoi antérieur est alors ignoré à l'écran.
+  let generationConversation = 0;
   let compteurLecteurFlux = 0;
 
   function tourAssistantOccupe() {
@@ -2595,6 +2595,8 @@ if (typeof module !== "undefined" && module.exports) {
   function ouvrirCommandeDansAtelier(commandeId) {
     const stDiv = trouverParDataset($("#stations"), ".station", "id", "atelier");
     if (stDiv) {
+      // En plein écran, l'Atelier s'ouvrirait derrière le panneau, sur un fond inerte.
+      if (estPanneauAssistantPleinEcran()) fermerPanneauAssistant(false);
       ouvrirLentille("atelier", stDiv.querySelector("button"));
     } else if (commandeId) {
       avis(`Commande ${commandeId} dans l'Atelier.`);
@@ -3243,7 +3245,7 @@ if (typeof module !== "undefined" && module.exports) {
               },
               h("span", { class: "assistant-hist-titre" }, titre),
               c.modifie_le || c.cree_le
-                ? h("span", { class: "assistant-hist-date" }, String(c.modifie_le || c.cree_le).slice(0, 16).replace("T", " "))
+                ? h("span", { class: "assistant-hist-date" }, dateConversation(c.modifie_le || c.cree_le))
                 : null
             )
           );
@@ -3258,19 +3260,43 @@ if (typeof module !== "undefined" && module.exports) {
     }
   }
 
+  function dateConversation(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleString("fr-FR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  }
+
   async function chargerConversationAssistant(conversationId, { silencieux = false } = {}) {
     if (!conversationId || !RE_IDENT_ASSISTANT.test(conversationId)) return;
+    const changement = conversationId !== assistantConversationId;
+    // Un simple rechargement ne doit pas effacer le message en train de partir.
+    if (!changement && envoiAssistantEnCours) return;
+    if (changement) {
+      generationConversation += 1;
+      envoiAssistantEnCours = false;
+      majControlesEnvoiAssistant();
+    }
+    const generation = generationConversation;
     try {
       const res = await apiRequete(`/api/assistant/conversations/${encodeURIComponent(conversationId)}`);
+      if (generation !== generationConversation || envoiAssistantEnCours) return;
       const conv = res.conversation || {};
       assistantConversationId = conversationId;
       majDisponibiliteAssistant(true);
-      rendreConversationComplete(conv);
 
       const tourActifId =
         typeof conv.tour_actif === "string" && RE_IDENT_ASSISTANT.test(conv.tour_actif)
           ? conv.tour_actif
           : null;
+      const lecteurGarde =
+        lecteurFluxActif &&
+        lecteurFluxActif.conversationId === conversationId &&
+        lecteurFluxActif.tourId === tourActifId;
+      if (!lecteurGarde) arreterLecteurFlux();
+      rendreConversationComplete(conv);
+      if (lecteurGarde && messagesAssistantEl) {
+        messagesAssistantEl.append(lecteurFluxActif.dom.article);
+      }
       ecrireSessionAssistant({
         conversation_id: conversationId,
         tour_id: tourActifId,
@@ -3310,6 +3336,7 @@ if (typeof module !== "undefined" && module.exports) {
 
     // Verrou partagé posé avant toute attente réseau (Entrée, bouton, exemples, Résumer le rapport)
     envoiAssistantEnCours = true;
+    const generation = generationConversation;
     const textePrecedent = saisieAssistantEl ? saisieAssistantEl.value : "";
     if (saisieAssistantEl && messageExplicite === null) {
       saisieAssistantEl.value = "";
@@ -3331,12 +3358,15 @@ if (typeof module !== "undefined" && module.exports) {
         method: "POST",
         body: payload,
       });
+      // Massi est passé à autre chose : le tour continue, il reste dans l'historique.
+      if (generation !== generationConversation) return;
       assistantConversationId = res.conversation_id;
       demarrerLecteurFlux(res.conversation_id, res.tour_id, {
         question: texte,
         domExistant: domOptimiste,
       });
     } catch (err) {
+      if (generation !== generationConversation) return;
       envoiAssistantEnCours = false;
       majBarreTourActif(false);
       if (err.code === "ASSISTANT_INDISPONIBLE" || err.status === 503) {
@@ -3351,12 +3381,15 @@ if (typeof module !== "undefined" && module.exports) {
         saisieAssistantEl.value = textePrecedent;
       }
     } finally {
-      envoiAssistantEnCours = false;
-      majControlesEnvoiAssistant();
+      if (generation === generationConversation) {
+        envoiAssistantEnCours = false;
+        majControlesEnvoiAssistant();
+      }
     }
   }
 
   function nouvelleConversationAssistant() {
+    generationConversation += 1;
     arreterLecteurFlux();
     envoiAssistantEnCours = false;
     assistantConversationId = null;
@@ -3607,6 +3640,7 @@ if (typeof module !== "undefined" && module.exports) {
       else ouvrirPanneauAssistant(document.activeElement);
       return;
     }
+    if (assistantOuvert && estPanneauAssistantPleinEcran()) return;
     if (/^[1-7]$/.test(e.key) && vueCourante) {
       const id = vueCourante.ordre_stations[Number(e.key) - 1];
       if (id) {

@@ -5,7 +5,7 @@
  * Affiche uniquement la page de secours lorsque le serveur local est arrêté.
  */
 
-const SW_VERSION = "trone-v0.5-assistant";
+const SW_VERSION = "trone-v0.5.1-assistant";
 
 const PAGE_ARRETE = `<!DOCTYPE html>
 <html lang="fr">

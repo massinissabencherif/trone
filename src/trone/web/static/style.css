@@ -739,7 +739,7 @@ dialog.palette::backdrop {
   opacity: 0;
   transition: opacity var(--vite);
   pointer-events: none;
-  z-index: 40;
+  z-index: 70;
 }
 
 .avis.vu {
@@ -873,6 +873,7 @@ body.assistant-ouvert .centre {
 .assistant-liste-conversations {
   padding: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
 }
 
@@ -898,9 +899,14 @@ body.assistant-ouvert .centre {
 }
 
 .assistant-hist-titre {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.assistant-hist-date {
+  flex-shrink: 0;
 }
 
 .assistant-hist-date,

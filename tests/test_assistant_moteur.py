@@ -1540,3 +1540,29 @@ def test_phrases_sans_double_ponctuation(env_trone: dict[str, Any]) -> None:
     # La mention « prêt dans l'Atelier » dans Ensuite n'est pas coupée au milieu du sens
     assert "prêt dans l'Atelier" in arb["ensuite"], f"Fin de phrase coupée : {arb['ensuite']!r}"
     assert "prêt dans…" not in arb["ensuite"]
+
+
+def test_import_echoue_ne_laisse_aucun_module_a_demi_charge(tmp_path: Path) -> None:
+    import sys
+
+    from trone.noyau import confinement
+    from trone.noyau.erreurs import ErreurTrone
+
+    paquet = tmp_path / "src" / "paquet_essai"
+    paquet.mkdir(parents=True)
+    (paquet / "__init__.py").write_text("", encoding="utf-8")
+    (paquet / "interface.py").write_text("from paquet_essai import frere\nraise RuntimeError('panne')\n", encoding="utf-8")
+    (paquet / "frere.py").write_text("x = 1\n", encoding="utf-8")
+    racine = tmp_path / "src"
+    try:
+        parent = confinement.importer_module_confine(racine, "paquet_essai", "paquet_essai")
+        with pytest.raises(ErreurTrone):
+            confinement.importer_module_confine(racine, "paquet_essai", "interface")
+        assert not hasattr(parent, "interface")
+        assert not hasattr(parent, "frere")
+
+        (paquet / "interface.py").write_text("from paquet_essai import frere\nok = frere.x\n", encoding="utf-8")
+        assert confinement.importer_module_confine(racine, "paquet_essai", "interface").ok == 1
+    finally:
+        confinement.purger_paquet("paquet_essai")
+    assert "paquet_essai" not in sys.modules

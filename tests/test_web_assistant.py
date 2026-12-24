@@ -573,7 +573,7 @@ def test_service_worker_sans_cache_api(env_trone: dict[str, Any]) -> None:
         code = r_sw.text
 
     assert "SW_VERSION" in code
-    assert "trone-v0.5-assistant" in code
+    assert "trone-v0.5.1-assistant" in code
     assert 'startsWith("/api/")' in code
     assert 'self.skipWaiting()' in code
     assert 'self.clients.claim()' in code
@@ -1391,3 +1391,99 @@ assert.strictEqual(mod.estCheminSourceCarte("code/trone/JETON.txt"), null);
 """
     _executer_node(script)
 
+
+_ROUTES_CONVERSATIONS_JS = """
+const assert = require("assert");
+const conv = (id, tour) => ({ status: 200, json: { conversation: {
+  conversation_id: id, tour_actif: tour, commandes: [],
+  tours: [{ tour_id: "t-" + id, question: "Question " + id, reponse: "Reponse " + id, etat: "fini", propositions: [] }]
+    .concat(tour ? [{ tour_id: tour, question: "En cours", etat: "en_cours" }] : []),
+} } });
+"""
+
+
+@pytest.mark.skipif(_node_binaire() is None, reason="Moteur JavaScript node indisponible sans installation")
+def test_js_nouveau_pendant_un_envoi_ignore_le_retour() -> None:
+    """« Nouveau » pendant un envoi : le retour ne ramène pas l'ancienne conversation et le verrou suit la nouvelle."""
+    script = _ROUTES_CONVERSATIONS_JS + f"""
+const {{ creerHarnais }} = require({str(HARNAIS_JS_PATH)!r});
+(async () => {{
+  const retours = [];
+  const lus = [];
+  const h = creerHarnais({{ fetchHandler(req) {{
+    if (req.url === "/api/assistant/tours") return new Promise((r) => retours.push(r));
+    if (req.url.includes("/evenements")) {{
+      lus.push(req.url);
+      return {{ status: 200, json: {{ evenements: [], curseur: 0, fini: false }} }};
+    }}
+  }} }});
+  await h.viderMicrotaches();
+  const saisie = h.document.getElementById("assistant-saisie");
+  const envoyer = h.document.getElementById("assistant-envoyer");
+  const entree = () => saisie.dispatchEvent({{ type: "keydown", key: "Enter", shiftKey: false, isComposing: false }});
+
+  saisie.value = "Ancienne"; entree();
+  h.document.getElementById("assistant-btn-nouveau").click();
+  saisie.value = "Nouvelle"; entree();
+  assert.strictEqual(retours.length, 2);
+
+  retours[0]({{ status: 201, json: {{ conversation_id: "conv-a", tour_id: "tour-a" }} }});
+  await h.viderMicrotaches();
+  assert.strictEqual(lus.length, 0, "le retour perime ne demarre aucun lecteur");
+  assert.strictEqual(envoyer.disabled, true, "le retour perime ne libere pas le verrou du nouvel envoi");
+
+  retours[1]({{ status: 201, json: {{ conversation_id: "conv-b", tour_id: "tour-b" }} }});
+  await h.viderMicrotaches();
+  assert.ok(lus.length >= 1 && lus.every((u) => u.includes("conv-b")), String(lus));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    _executer_node(script)
+
+
+@pytest.mark.skipif(_node_binaire() is None, reason="Moteur JavaScript node indisponible sans installation")
+def test_js_changer_de_conversation_pendant_un_tour() -> None:
+    """Rechargement de la même conversation : le tour en cours reste à l'écran. Reprise sans second lecteur."""
+    script = _ROUTES_CONVERSATIONS_JS + f"""
+const {{ creerHarnais }} = require({str(HARNAIS_JS_PATH)!r});
+(async () => {{
+  const lus = [];
+  const h = creerHarnais({{
+    sessionInitiale: {{ conversation_id: "conv-a", tour_id: "tour-a" }},
+    fetchHandler(req) {{
+      if (req.url === "/api/assistant/conversations") return {{ status: 200, json: {{ conversations: [
+        {{ conversation_id: "conv-a", titre: "A" }}, {{ conversation_id: "conv-b", titre: "B" }} ] }} }};
+      if (req.url === "/api/assistant/conversations/conv-a") return conv("conv-a", "tour-a");
+      if (req.url === "/api/assistant/conversations/conv-b") return conv("conv-b", null);
+      if (req.url.includes("/evenements")) {{
+        lus.push(req.url);
+        return {{ status: 200, json: {{ evenements: [], curseur: 0, fini: false }} }};
+      }}
+    }},
+  }});
+  await h.viderMicrotaches();
+  const actifs = () => h.document.querySelectorAll(".assistant-tour-actif").length;
+  const choisir = async (i) => {{
+    h.document.getElementById("assistant-btn-historique").click();
+    await h.viderMicrotaches();
+    h.document.querySelectorAll(".assistant-hist-item")[i].click();
+    await h.viderMicrotaches();
+  }};
+  assert.strictEqual(actifs(), 1);
+  await choisir(0);
+  assert.strictEqual(actifs(), 1, "recharger A garde son tour en cours a l'ecran");
+
+  await choisir(1);
+  assert.strictEqual(actifs(), 0, "B n'affiche pas le tour de A");
+  assert.strictEqual(h.document.getElementById("assistant-envoyer").disabled, false, "on peut ecrire dans B");
+  const avant = lus.length;
+  await h.avancerTemps(3000);
+  assert.strictEqual(lus.length, avant, "le tour de A n'est plus lu a l'ecran");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    _executer_node(script)
+
+
+def test_validation_du_plan_toujours_soumise_a_la_lecture() -> None:
+    """Après un échec, le bouton repasse par la règle de lecture : jamais réactivé directement."""
+    source = (RACINE_DEPOT / "src" / "trone" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "btnValider.disabled = false" not in source

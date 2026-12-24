@@ -209,8 +209,8 @@ def _charger_module_par_spec(
 
         mod_enfant = importlib.util.module_from_spec(spec)
         sys.modules[nom_courant] = mod_enfant
-        setattr(parent_mod, seg, mod_enfant)
         spec.loader.exec_module(mod_enfant)
+        setattr(parent_mod, seg, mod_enfant)
         parent_mod = mod_enfant
         courant_dir = sous_pkg_dir
 
@@ -276,7 +276,12 @@ def importer_module_confine(
                     nom not in deja_presents
                     or not module_est_confine(sys.modules.get(nom), racine_src)
                 ):
-                    sys.modules.pop(nom, None)
+                    retire = sys.modules.pop(nom, None)
+                    # Sans cela, `from paquet import module` rendrait un module à demi chargé.
+                    nom_parent, _, seg = nom.rpartition(".")
+                    parent = sys.modules.get(nom_parent) if nom_parent else None
+                    if parent is not None and getattr(parent, seg, None) is retire:
+                        delattr(parent, seg)
             raise ErreurTrone(
                 code,
                 f"Impossible de charger {nom_complet} depuis {racine_src} : {exc}",
