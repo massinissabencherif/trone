@@ -434,8 +434,72 @@ function calculerDelaiReprise(nbErreurs, pageCachee = false) {
   return pageCachee ? DELAI_FLUX_CACHE_MS : DELAI_FLUX_MS;
 }
 
+// ── Mesures d'utilité : textes (une valeur inconnue n'est jamais montrée comme un zéro) ──
+const MIN_COMMANDES_POUR_TAUX = 5;
+const NATURES_MESUREES = [
+  { cle: "modification", titre: "Commandes", une: "commande livrée", des: "commandes livrées" },
+  { cle: "analyse", titre: "Analyses croisées", une: "analyse rendue", des: "analyses rendues" },
+  { cle: "etude", titre: "Études", une: "étude rendue", des: "études rendues" },
+];
+
+function estNombre(v) {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
+function dureeLisible(secondes) {
+  if (!estNombre(secondes)) return "inconnu";
+  const total = Math.round(secondes);
+  const heures = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (heures >= 48) return `${Math.round(heures / 24)} jours`;
+  if (heures) return `${heures} h ${String(minutes).padStart(2, "0")}`;
+  return minutes ? `${minutes} min ${String(s).padStart(2, "0")} s` : `${s} s`;
+}
+
+function jetonsLisibles(n) {
+  if (!estNombre(n)) return "inconnu";
+  if (n < 1000) return String(n);
+  if (n < 999500) return `${Math.round(n / 1000)} k`;
+  return `${(n / 1e6).toFixed(1).replace(".", ",")} M`;
+}
+
+/** « 1 sur 1 » tant que l'échantillon est trop petit, un pourcentage ensuite. */
+function tauxLisible(taux, total) {
+  if (!estNombre(taux) || !total) return "inconnu";
+  if (total < MIN_COMMANDES_POUR_TAUX) return `${Math.round(taux * total)} sur ${total}`;
+  return `${Math.round(taux * 100)} %`;
+}
+
+function phraseMesures(mesures) {
+  const par = (mesures && mesures.par_nature) || {};
+  const morceaux = NATURES_MESUREES.filter((n) => par[n.cle] && par[n.cle].terminees > 0).map((n) => {
+    const b = par[n.cle];
+    const delai = estNombre(b.duree_mediane_s)
+      ? ` en ${dureeLisible(b.duree_mediane_s)}` +
+        (b.terminees > 1 ? " (médiane)" : "") +
+        (estNombre(b.massi_mediane_s) && b.massi_mediane_s >= 1 ? `, dont ${dureeLisible(b.massi_mediane_s)} à attendre ton geste` : "")
+      : "";
+    return `${b.terminees} ${b.terminees > 1 ? n.des : n.une}${delai}.`;
+  });
+  if (morceaux.length) return morceaux.join(" ");
+  const passees = NATURES_MESUREES.some((n) => par[n.cle] && par[n.cle].total > 0);
+  return passees
+    ? "Aucune commande terminée pour l'instant : pas encore de durée à montrer."
+    : "Aucune commande pour l'instant : rien à mesurer.";
+}
+
+function libelleSemaine(cle) {
+  const m = /^\d{4}-W(\d{2})$/.exec(String(cle || ""));
+  return m ? `S${Number(m[1])}` : String(cle || "");
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    dureeLisible,
+    jetonsLisibles,
+    tauxLisible,
+    phraseMesures,
     estCheminSourceCarte,
     rendreMarkdown,
     extraireBlocsComplets,
@@ -1726,7 +1790,8 @@ if (typeof module !== "undefined" && module.exports) {
             h("summary", {}, "Passer une commande"),
             construireFormulaireCommande()
           ),
-          construireFormulaireIdee()
+          construireFormulaireIdee(),
+          h("button", { type: "button", class: "geste", "data-focus-cle": "lentille:atelier:outil:mesures", onclick: ouvrirVueMesures }, "Mesures")
         );
       }
       return h("div", { class: "lentille-outil" }, construireFormulaireIdee());
@@ -1940,6 +2005,7 @@ if (typeof module !== "undefined" && module.exports) {
         "Atelier",
         () => ouvrirPanneauPalette("Passer une commande", construireFormulaireCommande({ onSucces: fermerPalette })),
       ]);
+      verbes.push(["Mesures de l'Atelier", "Atelier", ouvrirVueMesures]);
     }
     verbes.push(
       ["Noter une idée", "Atelier · idées", () => ouvrirPanneauPalette("Noter une idée", construireFormulaireIdee({ onSucces: fermerPalette }))],
@@ -2327,6 +2393,149 @@ if (typeof module !== "undefined" && module.exports) {
     });
 
     await chargerPlan();
+  }
+
+  function carteMesures(nature, b) {
+    const finies = b.terminees + b.echecs;
+    const lignes = [
+      ["Terminées", String(b.terminees)],
+      ["En cours", String(b.en_cours)],
+      b.abandonnees ? ["Abandonnées", String(b.abandonnees)] : null,
+      finies ? ["En échec", tauxLisible(b.taux_echec, finies)] : null,
+      nature.cle === "modification" && b.terminees
+        ? ["Acceptées du premier coup", tauxLisible(b.taux_premier_passage, b.terminees)]
+        : null,
+      b.terminees ? ["Durée médiane", dureeLisible(b.duree_mediane_s)] : null,
+      b.terminees ? ["dont attente de ton geste", dureeLisible(b.massi_mediane_s)] : null,
+      ["Jetons des stagiaires", jetonsLisibles(Object.values(b.jetons_par_agent || {}).reduce((a, n) => a + n, 0) || null)],
+    ].filter(Boolean);
+    return h(
+      "section",
+      { class: "mesures-carte" },
+      h("h4", {}, nature.titre),
+      h("dl", {}, ...lignes.flatMap(([t, v]) => [h("dt", {}, t), h("dd", {}, v)])),
+      finies < MIN_COMMANDES_POUR_TAUX
+        ? h("p", { class: "mesures-reserve" }, "Trop peu de commandes pour conclure.")
+        : null
+    );
+  }
+
+  function graphiqueSemaines(semaines) {
+    const L = 36;
+    const H = 64;
+    const max = Math.max(1, ...semaines.map((s) => s.terminees + s.echecs));
+    const resume = semaines
+      .map((s) => `${libelleSemaine(s.semaine)} : ${s.terminees} terminée(s), ${s.echecs} en échec`)
+      .join(" ; ");
+    const svg = svgEl("svg", {
+      class: "mesures-semaines",
+      viewBox: `0 0 ${L * semaines.length} ${H + 30}`,
+      role: "img",
+      "aria-label": resume,
+    });
+    semaines.forEach((s, i) => {
+      const x = i * L + 8;
+      const hOk = (s.terminees / max) * H;
+      const hKo = (s.echecs / max) * H;
+      svg.append(svgEl("line", { class: "axe", x1: x - 4, x2: x + 24, y1: H + 14, y2: H + 14 }));
+      if (hOk) svg.append(svgEl("rect", { class: "ok", x, y: 14 + H - hOk, width: 20, height: hOk }));
+      if (hKo) svg.append(svgEl("rect", { class: "ko", x: x + 0.75, y: 14 + H - hOk - hKo, width: 18.5, height: hKo }));
+      const total = s.terminees + s.echecs;
+      if (total) {
+        const n = svgEl("text", { x: x + 10, y: 10 + H - hOk - hKo });
+        n.textContent = s.echecs ? `${s.terminees}+${s.echecs}` : String(total);
+        svg.append(n);
+      }
+      const nom = svgEl("text", { class: "nom", x: x + 10, y: H + 26 });
+      nom.textContent = libelleSemaine(s.semaine);
+      svg.append(nom);
+    });
+    return svg;
+  }
+
+  function barrePartage(c) {
+    if (!estNombre(c.massi_s) || !estNombre(c.forge_s) || c.massi_s + c.forge_s === 0) return "inconnu";
+    const part = (c.massi_s / (c.massi_s + c.forge_s)) * 100;
+    const svg = svgEl("svg", {
+      class: "mesures-partage",
+      viewBox: "0 0 100 8",
+      preserveAspectRatio: "none",
+      "aria-hidden": "true",
+    });
+    svg.append(
+      svgEl("rect", { class: "forge", x: 0, y: 0, width: 100, height: 8 }),
+      svgEl("rect", { class: "massi", x: 0, y: 0, width: part, height: 8 })
+    );
+    return h("div", {}, svg, h("span", { class: "mesures-part" }, `toi ${dureeLisible(c.massi_s)}`), " ", h("span", { class: "mesures-part" }, `Forge ${dureeLisible(c.forge_s)}`));
+  }
+
+  function tableauRecentes(recentes) {
+    const entetes = ["Commande", "État", "Durée", "Qui attendait qui", "Jetons"];
+    return h(
+      "div",
+      { class: "mesures-tableau", tabindex: "0", role: "region", "aria-label": "Commandes récentes" },
+      h(
+        "table",
+        {},
+        h("thead", {}, h("tr", {}, ...entetes.map((t) => h("th", { scope: "col" }, t)))),
+        h(
+          "tbody",
+          {},
+          ...recentes.map((c) =>
+            h(
+              "tr",
+              {},
+              h("td", {}, c.titre || c.id, h("span", { class: "mesures-depot" }, c.depot || "")),
+              h("td", {}, libelleEtatCommande(c.etat)),
+              h("td", {}, dureeLisible(c.duree_totale_s)),
+              h("td", {}, barrePartage(c)),
+              h("td", {}, jetonsLisibles(c.jetons))
+            )
+          )
+        )
+      )
+    );
+  }
+
+  async function ouvrirVueMesures() {
+    // La phrase de tête remplace le texte d'attente dans la même zone, pour qu'un lecteur d'écran l'annonce.
+    const phrase = h("p", { class: "mesures-phrase", role: "status" }, "Calcul des mesures…");
+    const zone = h(
+      "div",
+      { class: "vue-document vue-mesures", "hx-disable": true, tabindex: "0", role: "region", "aria-label": "Mesures de l'Atelier" },
+      phrase
+    );
+    ouvrirPanneauPalette("Mesures de l'Atelier", zone);
+    try {
+      const m = (await apiRequete("/api/atelier/mesures")).mesures;
+      if (!m || !m.par_nature || !Array.isArray(m.semaines) || !Array.isArray(m.recentes)) {
+        throw new Error("Réponse illisible du Trône. Ferme ce panneau et réessaie.");
+      }
+      const cartes = NATURES_MESUREES.filter((n) => m.par_nature[n.cle] && m.par_nature[n.cle].total > 0);
+      const contenu = [];
+      if (cartes.length) {
+        contenu.push(
+          h("div", { class: "mesures-cartes" }, ...cartes.map((n) => carteMesures(n, m.par_nature[n.cle]))),
+          h("h4", {}, "Commandes finies par semaine"),
+          graphiqueSemaines(m.semaines),
+          h("p", { class: "vue-document-indice" }, "Barre pleine : terminées. Contour pointillé : en échec."),
+          h("h4", {}, "Commandes récentes"),
+          tableauRecentes(m.recentes),
+          h(
+            "p",
+            { class: "vue-document-indice" },
+            "« Toi » : la commande attendait un geste de ta part, nuit comprise. Ce n'est pas ton temps de travail."
+          )
+        );
+      }
+      if (m.illisibles) {
+        contenu.push(h("p", { class: "msg-erreur-inline" }, `${m.illisibles} commande(s) illisible(s), non comptée(s).`));
+      }
+      phrase.textContent = phraseMesures(m);
+      zone.append(...contenu);
+    } catch (err) {
+      zone.replaceChildren(h("p", { class: "msg-erreur-inline", role: "alert" }, err.message));
+    }
   }
 
   async function ouvrirVueRapportCommande(commandeId, titreInitial = "") {

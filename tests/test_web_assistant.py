@@ -573,7 +573,7 @@ def test_service_worker_sans_cache_api(env_trone: dict[str, Any]) -> None:
         code = r_sw.text
 
     assert "SW_VERSION" in code
-    assert "trone-v0.5.1-assistant" in code
+    assert "trone-v0.6-mesures" in code
     assert 'startsWith("/api/")' in code
     assert 'self.skipWaiting()' in code
     assert 'self.clients.claim()' in code

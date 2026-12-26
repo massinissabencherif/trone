@@ -1506,3 +1506,135 @@ ol.md-liste {
     display: none;
   }
 }
+
+/* Mesures d'utilité de l'Atelier */
+.vue-mesures h4 {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.mesures-phrase {
+  font-size: 17px;
+  line-height: 1.45;
+}
+
+.mesures-cartes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 10px;
+}
+
+.mesures-carte {
+  border: 1px solid var(--trait);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.mesures-carte dl {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 12px;
+  margin-top: 8px;
+  font-size: 13px;
+}
+
+.mesures-carte dt {
+  color: var(--faible);
+}
+
+.mesures-carte dd {
+  text-align: right;
+}
+
+.mesures-reserve {
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--accent);
+}
+
+.mesures-semaines {
+  width: 100%;
+  max-width: 420px;
+  height: auto;
+}
+
+.mesures-semaines .axe {
+  stroke: var(--trait);
+}
+
+.mesures-semaines .ok {
+  fill: var(--accent);
+}
+
+.mesures-semaines .ko {
+  fill: none;
+  stroke: var(--alerte);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 2;
+}
+
+.mesures-semaines text {
+  fill: var(--texte);
+  font-size: 10px;
+  text-anchor: middle;
+}
+
+.mesures-semaines .nom {
+  fill: var(--faible);
+}
+
+.mesures-tableau {
+  overflow-x: auto;
+}
+
+.mesures-tableau table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.mesures-tableau th,
+.mesures-tableau td {
+  text-align: left;
+  vertical-align: top;
+  padding: 6px 10px 6px 0;
+  border-bottom: 1px solid var(--trait);
+}
+
+.mesures-tableau th {
+  font-weight: 500;
+  color: var(--faible);
+}
+
+.mesures-tableau td:nth-child(3),
+.mesures-tableau td:nth-child(5) {
+  white-space: nowrap;
+}
+
+.mesures-depot {
+  display: block;
+  font-size: 12px;
+  color: var(--faible);
+}
+
+.mesures-partage {
+  display: block;
+  width: 100%;
+  min-width: 130px;
+  height: 7px;
+  margin: 5px 0 3px;
+}
+
+.mesures-partage .forge {
+  fill: var(--trait);
+}
+
+.mesures-partage .massi {
+  fill: var(--accent);
+}
+
+.mesures-part {
+  display: inline-block;
+  margin-right: 8px;
+  white-space: nowrap;
+}
