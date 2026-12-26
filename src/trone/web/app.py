@@ -431,6 +431,15 @@ async def _lire_corps_json(request: Request, *, autoriser_vide: bool = False) ->
     return donnees
 
 
+class _Statiques(StaticFiles):
+    """Fichiers du Trône, revalidés à chaque chargement : une mise à jour s'affiche sans vider le cache."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        reponse = super().file_response(*args, **kwargs)
+        reponse.headers["Cache-Control"] = "no-cache"
+        return reponse
+
+
 def creer_app(
     cfg: Config | None = None,
     *,
@@ -825,6 +834,10 @@ def creer_app(
             )
         )
         return JSONResponse({"version_api": noyau.VERSION_API, "commande": res})
+
+    async def api_atelier_mesures(_request: Request) -> JSONResponse:
+        res = await anyio.to_thread.run_sync(noyau.mesures_atelier, obtenir_cfg())
+        return JSONResponse({"version_api": noyau.VERSION_API, "mesures": res})
 
     async def api_commande_rapport(request: Request) -> JSONResponse:
         c = obtenir_cfg()
@@ -1384,6 +1397,7 @@ def creer_app(
         Route("/api/commandes/{ident:str}/abandonner", api_commande_abandonner, methods=["POST"]),
         Route("/api/commandes/{ident:str}/reessayer", api_commande_reessayer, methods=["POST"]),
         Route("/api/commandes/{ident:str}/reprendre", api_commande_reprendre, methods=["POST"]),
+        Route("/api/atelier/mesures", api_atelier_mesures, methods=["GET"]),
         Route("/api/commandes/{ident:str}/rapport", api_commande_rapport, methods=["GET"]),
         Route("/api/commandes/{ident:str}/valider-plan-etude", api_commande_valider_plan_etude, methods=["POST"]),
         Route("/api/commandes/{ident:str}/corriger-plan-etude", api_commande_corriger_plan_etude, methods=["POST"]),
@@ -1420,7 +1434,7 @@ def creer_app(
         Route("/icon-512.png", route_icone_512, methods=["GET"]),
         Route("/static/icon-192.png", route_icone_192, methods=["GET"]),
         Route("/static/icon-512.png", route_icone_512, methods=["GET"]),
-        Mount("/static", app=StaticFiles(directory=str(DOSSIER_STATIC), check_dir=False), name="static"),
+        Mount("/static", app=_Statiques(directory=str(DOSSIER_STATIC), check_dir=False), name="static"),
     ]
 
     application = Starlette(

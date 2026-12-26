@@ -20,6 +20,7 @@ from .confinement import (
 from .erreurs import ErreurTrone
 
 VERSION_API_ATELIER = 1
+VERSION_MESURES_ATELIER = 2
 
 _RE_IDENT_STRICT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _RE_CONVERSATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -325,6 +326,21 @@ def mesures_atelier(cfg: Config) -> dict[str, Any]:
             "ERREUR_ATELIER",
             "atelier.interface.mesures_globales n'a pas renvoyé un dictionnaire.",
         )
+    version = donnees.get("schema_version")
+    if version != VERSION_MESURES_ATELIER:
+        en_avance = isinstance(version, int) and version > VERSION_MESURES_ATELIER
+        raise ErreurTrone(
+            "API_INCOMPATIBLE",
+            "L'Atelier installé est plus récent que le Trône : mets le Trône à jour, puis relance-le."
+            if en_avance
+            else "L'Atelier installé ne fournit pas encore ces mesures : mets-le à jour, puis relance le Trône.",
+        )
+    if not (
+        isinstance(donnees.get("par_nature"), dict)
+        and isinstance(donnees.get("semaines"), list)
+        and isinstance(donnees.get("recentes"), list)
+    ):
+        raise ErreurTrone("ERREUR_ATELIER", "Les mesures renvoyées par l'Atelier sont incomplètes.")
     return dict(donnees)
 
 
